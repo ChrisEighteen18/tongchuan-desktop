@@ -13,10 +13,10 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
       - name: Run engine, storage, localization and interaction tests
@@ -28,12 +28,29 @@ jobs:
           $tests = (Get-ChildItem Windows/tests/*.test.cjs).FullName
           node --test @tests Windows/tests/flow.cjs
       - name: Build the native x64 launcher
-        shell: cmd
+        shell: pwsh
         working-directory: Windows/launcher
         run: |
-          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
-          rc /nologo /fo app.res app.rc || exit /b 1
-          cl /nologo /O1 /W4 /utf-8 /MT /DUNICODE /D_UNICODE /Fe:LingoWave.exe launcher.c app.res user32.lib advapi32.lib shell32.lib /link /MACHINE:X64 /SUBSYSTEM:WINDOWS /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /MANIFEST:NO
+          $vswhere = Join-Path ([Environment]::GetFolderPath("ProgramFilesX86")) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { Write-Output '::error::Missing Visual Studio x64 build tools'; exit 1 }
+          Write-Host "Using Visual Studio from $vs"
+          $tools = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $commands = @(
+            ('call "{0}" -arch=x64 -host_arch=x64 || exit /b 1' -f $tools)
+            'rc.exe /nologo /fo app.res app.rc || exit /b 1'
+            'cl.exe /nologo /std:c11 /O1 /W4 /utf-8 /MT /DUNICODE /D_UNICODE /Fe:LingoWave.exe launcher.c app.res user32.lib advapi32.lib shell32.lib /link /MACHINE:X64 /SUBSYSTEM:WINDOWS /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /MANIFEST:NO'
+          )
+          $batch = Join-Path $env:RUNNER_TEMP 'build-launcher.cmd'
+          $commands | Set-Content -Encoding ascii -LiteralPath $batch
+          & $batch 2>&1 | Tee-Object -Variable output
+          if ($LASTEXITCODE -ne 0) {
+            $detail = ($output | Select-Object -Last 4) -join ' '
+            Write-Output "::error::Launcher build failed. $detail"
+            exit 1
+          }
       - name: Verify a new desktop window (no audio capture)
         shell: pwsh
-        run: ./Windows/scripts/smoke.ps1
+        run: |
+          try { ./Windows/scripts/smoke.ps1 }
+          catch { Write-Output "::error::$($_.Exception.Message)"; exit 1 }
