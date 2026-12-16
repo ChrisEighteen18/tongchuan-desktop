@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.innaio.live.desktop</string>
+    <key>CFBundleName</key>
+    <string>音诺同传</string>
+    <key>CFBundleDisplayName</key>
+    <string>音诺同传</string>
+    <key>CFBundleExecutable</key>
+    <string>InnAIOLive</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon.icns</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>2</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh-Hans</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>en</string>
+        <string>de</string>
+        <string>fr</string>
+        <string>ja</string>
+        <string>es</string>
+        <string>it</string>
+    </array>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.productivity</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>26.0</string>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>选择翻译身边的声音时，音诺同传会使用麦克风听取现场发言，生成实时字幕和译文。</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>选择翻译电脑里的声音时，音诺同传会读取会议、视频或其他应用播放的声音，生成实时字幕和译文。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>翻译电脑里的声音需要屏幕与系统录音权限。音诺同传只接收音频，不录制屏幕画面。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>音诺同传使用 Mac 上的语音识别功能，将你选择的声音转换为文字，用于显示原文和翻译。</string>
+</dict>
+</plist>

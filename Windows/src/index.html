@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src 'self' file: data:; media-src blob:; worker-src 'self' blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<title>音诺同传</title>
+<link rel="icon" href="AppIcon.png">
+<link rel="stylesheet" href="style.css">
+<script src="engine.js" defer></script>
+<script src="store.js" defer></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<aside class="rail">
+  <div class="brand"><img src="AppIcon.png" alt="" width="36" height="36"><span>音诺同传</span></div>
+  <nav aria-label="同传">
+    <button data-page="home" title="个人同传" aria-current="page"><i data-icon="wave"></i><span>个人同传</span></button>
+    <button data-page="history" title="同传记录"><i data-icon="history"></i><span>同传记录</span></button>
+    <a href="https://aimeeting.innaio.com/" target="_blank" rel="noopener noreferrer" title="在浏览器中打开会议同传"><i data-icon="users"></i><span>会议同传</span><i data-icon="external"></i></a>
+  </nav>
+  <div class="spacer"></div>
+  <nav aria-label="偏好">
+    <button data-page="help" title="使用帮助"><i data-icon="help"></i><span>使用帮助</span></button>
+    <button data-page="settings" title="设置"><i data-icon="settings"></i><span>设置</span></button>
+  </nav>
+  <button class="profile" data-action="account" title="访客与本地账号"><i data-icon="user"></i><span class="grow"><b id="profileName">登录 / 注册</b><small id="profileState">当前为访客</small></span><i data-icon="chevron"></i></button>
+</aside>
+<main>
+  <section class="page" id="home">
+    <header class="pageHead"><h1>个人同传</h1><span class="muted row"><i data-icon="shield"></i>本机识别与翻译</span></header>
+    <div class="content">
+      <section class="panel bench">
+        <div class="inset">
+          <div class="row"><h2 class="grow">要翻译哪里的声音？</h2><button class="link" id="test"><i data-icon="sliders"></i><span>测试声音</span></button></div>
+          <div class="scenes" role="group" aria-label="选择声音来源">
+            <button class="scene" data-source="system"><span class="art"><svg class="hardware" viewBox="0 0 100 80" aria-hidden="true"><defs><linearGradient id="h0-rim" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#eff7ff"/><stop offset=".5" stop-color="#6689c2" stop-opacity="0.88"/><stop offset="1" stop-color="#6689c2"/></linearGradient><linearGradient id="h0-steel" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#f8fcff"/><stop offset=".5" stop-color="#728cc7" stop-opacity="0.88"/><stop offset="1" stop-color="#728cc7"/></linearGradient><linearGradient id="h0-stand" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#aabffc"/><stop offset=".5" stop-color="#4153c8" stop-opacity="0.88"/><stop offset="1" stop-color="#4153c8"/></linearGradient><linearGradient id="h0-screen" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#69d8ff"/><stop offset=".5" stop-color="#3047e7" stop-opacity="0.88"/><stop offset="1" stop-color="#3047e7"/></linearGradient><linearGradient id="h0-lap" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#3b82ff"/><stop offset=".5" stop-color="#322ccf" stop-opacity="0.88"/><stop offset="1" stop-color="#322ccf"/></linearGradient><linearGradient id="h0-mic" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#e8ddff"/><stop offset=".5" stop-color="#9f8aff" stop-opacity="1"/><stop offset="1" stop-color="#7056e9"/></linearGradient></defs><g transform="translate(15 14) rotate(-5 35 30)">
+<rect x="27" y="43" width="13" height="14" rx="2" fill="url(#h0-steel)"/><path d="M20 55Q20 53 23 53H45Q48 53 48 55V57H20Z" fill="url(#h0-rim)" stroke="#7b98c5" stroke-width=".5"/>
+<rect y="2" width="68" height="46" rx="8" fill="url(#h0-rim)" stroke="#acc4ff" stroke-width="1.1"/>
+<rect x="1" y="0" width="66" height="46" rx="7" fill="#f5faff" stroke="#a4bcf8" stroke-width=".7"/>
+<rect x="4" y="3" width="60" height="39" rx="4.5" fill="url(#h0-screen)"/>
+<path d="M4 34Q26 8 39 24T64 14V38Q64 42 60 42H8Q4 42 4 38Z" fill="url(#h0-lap)" opacity=".84"/>
+<path d="M4 24Q18 15 30 27T64 21V38Q64 42 60 42H8Q4 42 4 38Z" fill="#9ef0fc" opacity=".33"/>
+<path d="M6 5H59L17 40H7Q5 39 5 36Z" fill="white" opacity=".13"/>
+<circle cx="34" cy="22.5" r="11.5" fill="white" opacity=".94"/><path d="M31.5 17.8Q30.5 17.4 30.5 18.5V26.5Q30.5 27.6 31.5 27.2L38.5 23.2Q39.5 22.5 38.5 21.8Z" fill="#3e61ef"/></g></svg></span><i data-icon="check"></i><strong>电脑里的声音</strong><small>看视频、听网课、旁听会议</small></button>
+            <button class="scene" data-source="mic"><span class="art"><svg class="hardware" viewBox="0 0 100 80" aria-hidden="true"><defs><linearGradient id="h1-rim" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#eff7ff"/><stop offset=".5" stop-color="#6689c2" stop-opacity="0.88"/><stop offset="1" stop-color="#6689c2"/></linearGradient><linearGradient id="h1-steel" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#f8fcff"/><stop offset=".5" stop-color="#728cc7" stop-opacity="0.88"/><stop offset="1" stop-color="#728cc7"/></linearGradient><linearGradient id="h1-stand" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#aabffc"/><stop offset=".5" stop-color="#4153c8" stop-opacity="0.88"/><stop offset="1" stop-color="#4153c8"/></linearGradient><linearGradient id="h1-screen" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#69d8ff"/><stop offset=".5" stop-color="#3047e7" stop-opacity="0.88"/><stop offset="1" stop-color="#3047e7"/></linearGradient><linearGradient id="h1-lap" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#3b82ff"/><stop offset=".5" stop-color="#322ccf" stop-opacity="0.88"/><stop offset="1" stop-color="#322ccf"/></linearGradient><linearGradient id="h1-mic" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#e8ddff"/><stop offset=".5" stop-color="#9f8aff" stop-opacity="1"/><stop offset="1" stop-color="#7056e9"/></linearGradient></defs><g transform="translate(21 5) rotate(9 26 32)">
+<path d="M26 47V61M13 62H39" stroke="#445bb4" stroke-width="5" stroke-linecap="round"/>
+<path d="M26 47V60M13 61H39" stroke="url(#h1-steel)" stroke-width="3.6" stroke-linecap="round"/>
+<path d="M5 26V30A21 21 0 0 0 47 30V26" fill="none" stroke="url(#h1-stand)" stroke-width="5" stroke-linecap="round"/>
+<rect x="12" y="0" width="28" height="45" rx="14" fill="url(#h1-mic)" stroke="#a899fc" stroke-width=".7"/>
+<rect x="13.4" y="1.5" width="25" height="41" rx="12.5" stroke="white" opacity=".25" fill="none"/>
+<path d="M16 20V12Q16 7 21 5" opacity=".55" fill="none" stroke="white" stroke-width="2" stroke-linecap="round"/>
+<path d="M30 11h9" stroke="#4643b9" opacity=".78" stroke-linecap="round" stroke-width="2.4"/><path d="M30 12h9" stroke="#d3c6ff" opacity=".7" stroke-width=".8"/><path d="M30 16h9" stroke="#4643b9" opacity=".78" stroke-linecap="round" stroke-width="2.4"/><path d="M30 17h9" stroke="#d3c6ff" opacity=".7" stroke-width=".8"/><path d="M30 21h9" stroke="#4643b9" opacity=".78" stroke-linecap="round" stroke-width="2.4"/><path d="M30 22h9" stroke="#d3c6ff" opacity=".7" stroke-width=".8"/><path d="M30 26h9" stroke="#4643b9" opacity=".78" stroke-linecap="round" stroke-width="2.4"/><path d="M30 27h9" stroke="#d3c6ff" opacity=".7" stroke-width=".8"/>
+<circle cx="26" cy="36" r="2" fill="#f9fcff"/></g></svg></span><i data-icon="check"></i><strong>身边的声音</strong><small>听现场讲座或面对面交流</small></button>
+            <button class="scene" data-source="both"><span class="art"><svg class="hardware" viewBox="0 0 100 80" aria-hidden="true"><defs><linearGradient id="h2-rim" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#eff7ff"/><stop offset=".5" stop-color="#6689c2" stop-opacity="0.88"/><stop offset="1" stop-color="#6689c2"/></linearGradient><linearGradient id="h2-steel" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#f8fcff"/><stop offset=".5" stop-color="#728cc7" stop-opacity="0.88"/><stop offset="1" stop-color="#728cc7"/></linearGradient><linearGradient id="h2-stand" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#aabffc"/><stop offset=".5" stop-color="#4153c8" stop-opacity="0.88"/><stop offset="1" stop-color="#4153c8"/></linearGradient><linearGradient id="h2-screen" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#47e5d1"/><stop offset=".5" stop-color="#1478ba" stop-opacity="0.88"/><stop offset="1" stop-color="#1478ba"/></linearGradient><linearGradient id="h2-lap" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#10a5b6"/><stop offset=".5" stop-color="#2e66d5" stop-opacity="0.88"/><stop offset="1" stop-color="#2e66d5"/></linearGradient><linearGradient id="h2-mic" x1=".12" y1="0" x2=".83" y2="1"><stop stop-color="#e8ddff"/><stop offset=".5" stop-color="#9f8aff" stop-opacity="1"/><stop offset="1" stop-color="#7056e9"/></linearGradient></defs><g transform="translate(-8 -3) scale(.94)"><g transform="translate(15 14) rotate(-5 35 30)">
+<rect x="27" y="43" width="13" height="14" rx="2" fill="url(#h2-steel)"/><path d="M20 55Q20 53 23 53H45Q48 53 48 55V57H20Z" fill="url(#h2-rim)" stroke="#7b98c5" stroke-width=".5"/>
+<rect y="2" width="68" height="46" rx="8" fill="url(#h2-rim)" stroke="#acc4ff" stroke-width="1.1"/>
+<rect x="1" y="0" width="66" height="46" rx="7" fill="#f5faff" stroke="#a4bcf8" stroke-width=".7"/>
+<rect x="4" y="3" width="60" height="39" rx="4.5" fill="url(#h2-screen)"/>
+<path d="M4 34Q26 8 39 24T64 14V38Q64 42 60 42H8Q4 42 4 38Z" fill="url(#h2-lap)" opacity=".84"/>
+<path d="M4 24Q18 15 30 27T64 21V38Q64 42 60 42H8Q4 42 4 38Z" fill="#9ef0fc" opacity=".33"/>
+<path d="M6 5H59L17 40H7Q5 39 5 36Z" fill="white" opacity=".13"/>
+<circle cx="34" cy="22.5" r="11.5" fill="white" opacity=".94"/><path d="M31.5 17.8Q30.5 17.4 30.5 18.5V26.5Q30.5 27.6 31.5 27.2L38.5 23.2Q39.5 22.5 38.5 21.8Z" fill="#3e61ef"/></g></g><g transform="translate(38 20) scale(.79)"><g transform="translate(21 5) rotate(9 26 32)">
+<path d="M26 47V61M13 62H39" stroke="#445bb4" stroke-width="5" stroke-linecap="round"/>
+<path d="M26 47V60M13 61H39" stroke="url(#h2-steel)" stroke-width="3.6" stroke-linecap="round"/>
+<path d="M5 26V30A21 21 0 0 0 47 30V26" fill="none" stroke="url(#h2-stand)" stroke-width="5" stroke-linecap="round"/>
+<rect x="12" y="0" width="28" height="45" rx="14" fill="url(#h2-mic)" stroke="#a899fc" stroke-width=".7"/>
+<rect x="13.4" y="1.5" width="25" height="41" rx="12.5" stroke="white" opacity=".25" fill="none"/>
+<path d="M16 20V12Q16 7 21 5" opacity=".55" fill="none" stroke="white" stroke-width="2" stroke-linecap="round"/>
+<path d="M30 11h9" stroke="#4643b9" opacity=".78" stroke-linecap="round" stroke-width="2.4"/><path d="M30 12h9" stroke="#d3c6ff" opacity=".7" stroke-width=".8"/><path d="M30 16h9" stroke="#4643b9" opacity=".78" stroke-linecap="round" stroke-width="2.4"/><path d="M30 17h9" stroke="#d3c6ff" opacity=".7" stroke-width=".8"/><path d="M30 21h9" stroke="#4643b9" opacity=".78" stroke-linecap="round" stroke-width="2.4"/><path d="M30 22h9" stroke="#d3c6ff" opacity=".7" stroke-width=".8"/><path d="M30 26h9" stroke="#4643b9" opacity=".78" stroke-linecap="round" stroke-width="2.4"/><path d="M30 27h9" stroke="#d3c6ff" opacity=".7" stroke-width=".8"/>
+<circle cx="26" cy="36" r="2" fill="#f9fcff"/></g></g></svg></span><i data-icon="check"></i><strong>两边都翻译</strong><small>线上开会，我也要发言</small></button>
+          </div>
+          <div class="hint"><i data-icon="info"></i><span id="sourceHint"></span></div>
+          <div id="testStatus" role="status" hidden><div class="row" id="testLevels"></div><span id="testText"></span></div>
+          <div class="langline">
+            <label><span class="code" id="fromCode"></span><span class="grow"><small id="fromLabel">听到的语言</small><select id="from" aria-labelledby="fromLabel"></select></span><i data-icon="down"></i></label>
+            <button id="swap" class="btnIcon" title="交换语言" aria-label="交换语言"><i data-icon="swap"></i></button>
+            <label><span class="code" id="toCode"></span><span class="grow"><small id="toLabel">想看的字幕</small><select id="to" aria-labelledby="toLabel"></select></span><i data-icon="down"></i></label>
+          </div>
+          <div class="interpretation">
+            <button type="button" id="twoWay" role="switch" aria-checked="true" aria-describedby="directionHint">双向互译</button>
+            <span id="directionHint" aria-live="polite"></span>
+          </div>
+        </div>
+        <div class="launch">
+          <div class="wave" aria-hidden="true"><svg preserveAspectRatio="none" width="100%" height="100%" viewBox="0 0 960 98" fill="none" aria-hidden="true"><defs><linearGradient id="ribbon"><stop stop-color="#22a9ff"/><stop offset=".48" stop-color="#3662ff"/><stop offset="1" stop-color="#9754ff"/></linearGradient></defs><g stroke="url(#ribbon)" stroke-width="1" stroke-opacity=".23"><path d="M-1 56C114 65 155 2 232 50 S380 101 480 47 S660 94 744 43 S886 -2 962 58"/><path d="M-1 56.7C114 61.8 155 5.6 232 50 S380 97 480 47 S660 90.2 744 43 S886 2.0999999999999996 962 57.1"/><path d="M-1 57.4C114 58.6 155 9.2 232 50 S380 93 480 47 S660 86.4 744 43 S886 6.199999999999999 962 56.2"/><path d="M-1 58.1C114 55.4 155 12.8 232 50 S380 89 480 47 S660 82.6 744 43 S886 10.299999999999999 962 55.3"/><path d="M-1 58.8C114 52.2 155 16.4 232 50 S380 85 480 47 S660 78.8 744 43 S886 14.399999999999999 962 54.4"/><path d="M-1 59.5C114 49 155 20 232 50 S380 81 480 47 S660 75 744 43 S886 18.5 962 53.5"/><path d="M-1 60.2C114 45.8 155 23.6 232 50 S380 77 480 47 S660 71.2 744 43 S886 22.599999999999998 962 52.6"/><path d="M-1 60.9C114 42.599999999999994 155 27.2 232 50 S380 73 480 47 S660 67.4 744 43 S886 26.699999999999996 962 51.7"/><path d="M-1 61.6C114 39.4 155 30.8 232 50 S380 69 480 47 S660 63.6 744 43 S886 30.799999999999997 962 50.8"/><path d="M-1 62.3C114 36.2 155 34.4 232 50 S380 65 480 47 S660 59.800000000000004 744 43 S886 34.9 962 49.9"/><path d="M-1 63C114 33 155 38 232 50 S380 61 480 47 S660 56 744 43 S886 39 962 49"/><path d="M-1 63.7C114 29.799999999999997 155 41.6 232 50 S380 57 480 47 S660 52.2 744 43 S886 43.099999999999994 962 48.1"/><path d="M-1 64.4C114 26.599999999999994 155 45.2 232 50 S380 53 480 47 S660 48.400000000000006 744 43 S886 47.199999999999996 962 47.2"/><path d="M-1 65.1C114 23.4 155 48.800000000000004 232 50 S380 49 480 47 S660 44.6 744 43 S886 51.3 962 46.3"/><path d="M-1 65.8C114 20.199999999999996 155 52.4 232 50 S380 45 480 47 S660 40.800000000000004 744 43 S886 55.39999999999999 962 45.4"/><path d="M-1 66.5C114 17 155 56 232 50 S380 41 480 47 S660 37 744 43 S886 59.49999999999999 962 44.5"/><path d="M-1 67.2C114 13.799999999999997 155 59.6 232 50 S380 37 480 47 S660 33.2 744 43 S886 63.599999999999994 962 43.6"/><path d="M-1 67.9C114 10.599999999999994 155 63.2 232 50 S380 33 480 47 S660 29.400000000000006 744 43 S886 67.69999999999999 962 42.7"/><path d="M-1 68.6C114 7.399999999999999 155 66.8 232 50 S380 29 480 47 S660 25.60000000000001 744 43 S886 71.8 962 41.8"/><path d="M-1 69.3C114 4.199999999999996 155 70.4 232 50 S380 25 480 47 S660 21.799999999999997 744 43 S886 75.89999999999999 962 40.9"/><path d="M-1 70C114 1 155 74 232 50 S380 21 480 47 S660 18 744 43 S886 80 962 40"/></g></svg></div>
+          <button class="primary" id="launch"><i data-icon="download"></i><span>准备语言</span></button>
+          <div id="prepareStatus" role="status">首次使用需联网下载语言包。准备好后，点击开始同传。</div>
+        </div>
+      </section>
+      <div class="row latest"><h2 class="grow">最近同传</h2><button class="link" data-page="history">查看全部<i data-icon="chevron"></i></button></div>
+      <div id="recent" class="panel records"></div>
+    </div>
+  </section>
+  <section class="page" id="history" hidden>
+    <header class="pageHead"><h1>同传记录</h1><button class="primary" data-page="home"><i data-icon="plus"></i>新建同传</button></header>
+    <div class="content">
+      <div class="row filters"><label class="search grow"><i data-icon="search"></i><input type="search" id="search" placeholder="搜索标题、原文或译文" aria-label="搜索所有同传记录"></label>
+      <select id="sourceFilter" aria-label="筛选声音来源"><option value="">全部来源</option><option value="system">电脑声音</option><option value="mic">麦克风</option><option value="both">两边都翻译</option></select></div>
+      <div id="records" class="panel records"></div>
+    </div>
+  </section>
+  <section class="page" id="room" hidden>
+    <header class="pageHead">
+      <button class="btnIcon" id="back" data-page="history" aria-label="返回同传记录" title="返回同传记录"><i data-icon="back"></i></button>
+      <h1 id="roomTitle" class="grow"></h1>
+      <div id="recordActions" class="row">
+        <button class="btnIcon" id="rename" title="重命名" aria-label="重命名"><i data-icon="edit"></i></button>
+        <button class="btnIcon" id="delete" title="删除记录" aria-label="删除记录"><i data-icon="trash"></i></button>
+        <button class="secondary" id="export"><i data-icon="download"></i>导出</button>
+      </div>
+      <button id="openPip" class="secondary" title="在其他应用上方显示字幕"><i data-icon="pip"></i><span>悬浮字幕</span></button>
+    </header>
+    <div class="roomTools">
+      <div class="row meta"><span id="roomMeta" class="grow" aria-live="polite"></span><span id="clock"></span></div>
+      <div class="row roomSettings">
+        <button class="secondary" id="swapLive" hidden><i data-icon="swap"></i><span>切换方向</span></button>
+        <label id="findBar" class="search grow"><i data-icon="search"></i><input type="search" id="find" placeholder="搜索本次字幕" aria-label="搜索本次字幕"></label>
+        <div class="segments" data-mode-options></div><div class="segments" data-size-options></div>
+      </div>
+      <div id="roomStatus" role="status" hidden></div>
+      <div id="saveError" role="alert" hidden></div>
+    </div>
+    <div class="transcript" id="transcript" tabindex="0" aria-label="字幕"></div>
+    <button class="secondary" id="follow" hidden><i data-icon="down"></i>回到最新字幕</button>
+    <footer id="controls" class="row">
+      <div id="levels" class="row grow"></div>
+      <button class="secondary" id="pause"><i data-icon="pause"></i><span>暂停</span></button>
+      <button class="danger" id="end"><i data-icon="stop"></i>结束同传</button>
+    </footer>
+  </section>
+  <section class="page" id="settings" hidden>
+    <header class="pageHead"><h1>设置</h1></header>
+    <div class="content">
+      <h2>本地账号</h2>
+      <section class="panel">
+        <div class="row setting"><i data-icon="user"></i><div class="grow"><b id="accountName"></b><small id="accountNote"></small></div><button class="secondary" data-action="account" id="accountButton"></button></div>
+      </section>
+      <h2>字幕偏好</h2>
+      <section class="panel">
+        <div class="row setting"><div class="grow"><b>字幕显示</b><small>同时应用于主窗口和悬浮字幕</small></div><div class="segments" data-mode-options></div></div>
+        <div class="row setting"><b class="grow">字幕字号</b><div class="segments" data-size-options></div></div>
+        <div class="sample"><div class="original">How can I help you today?</div><div class="translation">今天我能帮你做些什么？</div></div>
+        <div class="row setting"><label for="defaultSource" class="grow">默认声音来源</label><select id="defaultSource"><option value="system">电脑里的声音</option><option value="mic">身边的声音</option><option value="both">两边都翻译</option></select></div>
+      </section>
+      <h2>数据与隐私</h2>
+      <section class="panel">
+        <div class="row setting"><i data-icon="shield"></i><div class="grow"><b>仅保留字幕</b><small>本机处理声音，不保存录音。字幕保存在当前 Chrome 配置文件，清除网站数据会移除记录。重要内容请及时导出。</small></div></div>
+      </section>
+    </div>
+  </section>
+  <section class="page" id="help" hidden>
+    <header class="pageHead"><h1>使用帮助</h1></header>
+    <div class="content">
+      <h2>开始第一次同传</h2>
+      <div class="panel">
+        <div class="setting"><b>1　选择声音和语言</b><small>电脑声音适合视频和网课，麦克风适合现场对话。线上会议可选两边都翻译，建议戴耳机。两种语言相同时，只显示原文。</small></div>
+        <div class="setting"><b>2　准备语言</b><small>开启「双向互译」会下载两种语音包和两个方向的翻译包。若其中一种无法下载，可关闭互译，仅准备当前方向。下载期间请保持应用开启。</small></div>
+        <div class="setting"><b>3　授权并开始</b><small>点击「开始同传」。翻译电脑声音时，选择正在播放的标签页或整个屏幕，并开启共享音频。仅共享某个窗口时可能没有声音。选择麦克风时，允许访问麦克风。</small></div>
+      </div>
+      <h2>常见问题</h2>
+      <div class="panel">
+        <details class="setting"><summary>两个人怎么互译？</summary><small>两边都翻译时，左侧选择电脑里对方说的语言，右侧选择你用麦克风说的语言。两路独立识别并互相翻译。如果共用一个麦克风，先选第一人说的语言，换人时点「切换方向」。单路不会自动判断说话语言。若电脑无法同时开启两路识别，可结束后选择单路互译。</small></details>
+        <details class="setting"><summary>双语和双向互译有什么区别？</summary><small>「双语」同时显示原文和译文。「双向互译」决定两种语言能否互相翻译。两路都说同一种语言时请关闭互译，选择统一的翻译方向。</small></details>
+        <details class="setting"><summary>听不到声音怎么办？</summary><small>回到首页，点「测试声音」，播放音频或说一句话，观察音量条是否变化。检查 Windows 输入设备、Chrome 权限和共享音频选项。测试结束后会释放设备，开始同传时需要再次选择共享内容。</small></details>
+        <details class="setting"><summary>如何只看悬浮字幕？</summary><small>同传中点击「悬浮字幕」，用标题栏拖动位置。点锁定可防止误触同传控件，仍可通过系统标题栏移动和调整窗口。点击隐藏收起工具栏，单击字幕即可恢复。</small></details>
+        <details class="setting"><summary>记录保存在哪里？</summary><small>记录留在本机当前 Chrome 配置文件中，不会同步到云端。访客记录无需密码即可查看。登录本地账号后会切换到该账号的记录。需要备份时，在记录详情中导出 TXT 文本或 SRT 字幕文件。</small></details>
+      </div>
+    </div>
+  </section>
+</main>
+<dialog id="dialog" aria-labelledby="dialogTitle">
+  <form id="dialogForm">
+    <div class="row"><h2 id="dialogTitle" class="grow"></h2><button type="button" id="closeDialog" class="btnIcon" aria-label="关闭"><i data-icon="close"></i></button></div>
+    <div id="dialogContent"></div>
+    <div id="dialogError" role="alert" hidden></div>
+    <div class="row dialogActions"><button type="button" id="cancelDialog" class="secondary">取消</button><button type="submit" id="confirmDialog" class="primary">确认</button></div>
+  </form>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>
