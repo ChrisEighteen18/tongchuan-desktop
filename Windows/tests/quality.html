@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>译澜 2.0 · Chrome 中英互译检查</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f7f7fc;color:#222440;font:15px/1.6 "Segoe UI Variable","Microsoft YaHei UI",sans-serif}
+main{max-width:1050px;margin:0 auto;padding:38px 24px}
+header,.bar,.model{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between}
+header>div{flex:1 1 430px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(23px,3vw,30px);font-weight:670}
+h2{font-size:18px;margin:24px 0 10px}
+p,.note,small{color:#62647e}
+p{margin-top:7px;font-size:14px}
+small{display:block;font-size:13px}
+button{font:inherit;font-weight:600;line-height:1.4;border:1px solid #d5d5ed;border-radius:10px;background:#fff;color:#403bc2;padding:10px 18px;cursor:pointer}
+#run{color:white;background:#514be2;border-color:#514be2}
+button:enabled:hover{filter:brightness(.94)}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid #a39cff;outline-offset:3px}
+#environment{color:#4942bb;font-weight:600;font-size:14px}
+#overview{margin-top:24px;padding:17px 20px;background:#efefff;border-radius:14px}
+#summary{font-size:17px}
+#summary[data-state="pending"]{color:#61532f}
+#platformNote{font-weight:600;color:#884911}
+.models{display:grid;gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.model,.sheet{background:white;border:1px solid #e2e3ef;border-radius:14px}
+.model{padding:14px 18px}
+.sheet{overflow:hidden}
+.sample{display:grid;grid-template-columns:minmax(100px,.6fr) minmax(0,2fr) minmax(0,2fr) minmax(115px,1fr);align-items:center;gap:14px;padding:13px 18px;font-size:14px;overflow-wrap:anywhere}
+.sample+.sample{border-top:1px solid #ececf4}
+.sample strong{font-weight:600}
+.head{background:#f0f0fa;color:#535675;font-size:13px;font-weight:600;padding-block:10px}
+[data-state="ok"]{color:#433ec3}
+[data-state="pending"]{color:#8d5411}
+[data-state="review"]{color:#ad3546}
+#manual{padding:0 0 16px}
+textarea{font:14px/1.5 monospace;width:100%;height:240px;padding:10px;color:inherit;border:1px solid #d5d5ed;border-radius:10px}
+[hidden]{display:none!important}
+@media(max-width:730px){
+  main{padding:22px 16px}
+  .models,.sample{grid-template-columns:1fr}
+  .sample{gap:5px}
+  .sample strong small{display:inline;margin-left:10px}
+  .head{display:none}
+  .source::before{content:"原文　";color:#62647e}
+  .target::before{content:"译文　";color:#62647e}
+}
+</style>
+<script src="quality.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <div id="environment">译澜 2.0 · 本机检查</div>
+      <h1>Chrome 中英互译检查</h1>
+      <p>只使用已安装的本机模型，不下载语言包，不申请录音或屏幕共享权限。</p>
+    </div>
+    <div class="bar">
+      <button id="run" type="button" disabled>开始检查</button>
+      <button id="copy" type="button" disabled>复制结果</button>
+    </div>
+  </header>
+  <section id="overview" aria-live="polite" aria-atomic="true">
+    <strong id="summary">等待页面就绪</strong>
+    <p id="platformNote"></p>
+    <p id="detail">使用桌面 Google Chrome 打开本页，点击「开始检查」。</p>
+    <p id="copyStatus" hidden></p>
+  </section>
+  <textarea hidden readonly id="report" aria-label="检查报告，可手动复制"></textarea>
+  <noscript><p>未完成检查。请允许此本地页面运行 JavaScript。</p></noscript>
+  <section>
+    <h2>本机模型</h2>
+    <div id="models" class="models"></div>
+    <p>识别仅检查模型可用性。若缺少模型，请在应用中准备中英文语言包，再用相同的 Chrome 配置重新检查。</p>
+  </section>
+  <section>
+    <h2>实际译文</h2>
+    <div class="sheet">
+      <div class="sample head"><span>方向与检查项</span><span>原文</span><span>本机译文</span><span>核对结果</span></div>
+      <div id="samples"></div>
+    </div>
+    <p>检查译文中的关键语义和数字。合理的改写可能需要人工复核，全部匹配也不能代表完整翻译质量。</p>
+  </section>
+  <section id="manual">
+    <h2>仍需现场验收</h2>
+    <p>在 Windows 应用中分别使用电脑声音、麦克风和同时收音。让同一音源交替说中英文，再让两边交替发言，核对原文、翻译方向、数字、延迟、重复字幕和停止前的最后一句。</p>
+  </section>
+</main>
+</body>
+</html>

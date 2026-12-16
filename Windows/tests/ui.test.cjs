@@ -143,6 +143,8 @@ async function boot({real = false, missing = false, preferences = null} = {}) {
           state.saves.set(item.id, structuredClone(item));
         }
         async remove(id) { state.saves.delete(id); }
+        static suggestTitle(item) { return item.lines[0]?.original || ''; }
+        static refineTitle(item) { return state.refine?.(item); }
         static export(...args) { return Store.export(...args); }
       };
       win.LiveEngine = class {
@@ -151,14 +153,8 @@ async function boot({real = false, missing = false, preferences = null} = {}) {
         async start(source, testing = false) {
           state.starts.push([source,testing]);
           if (state.denied) throw Error('未获得分享许可。');
+          if (state.evicted) { this.prepared = null; throw Error('请重新准备语言。'); }
           this.run = true;
-        }
-        async swapDirections() {
-          if (state.switchError) throw Error(state.switchError);
-          if (state.busy) await state.busy;
-          const {from,to} = this.prepared;
-          state.prepared = this.prepared = {...this.prepared, from:to, to:from};
-          return {from:to,to:from};
         }
         async stop() { state.stops = (state.stops || 0) + 1; this.run = false; }
         dispose() { state.disposed = true; }
@@ -173,16 +169,18 @@ async function boot({real = false, missing = false, preferences = null} = {}) {
 test('HTML IDs, local script order, form controls and all buttons are connected', async () => {
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
   assert.equal(ids.length, new Set(ids).size, 'Duplicate HTML ID');
-  assert.deepEqual([...html.matchAll(/<script src="([^"]+)" defer>/g)].map(m => m[1]), ['engine.js','store.js','app.js']);
+  assert.deepEqual([...html.matchAll(/<script src="([^"]+)" defer>/g)].map(m => m[1]), ['engine.js','store.js','locale.js','app.js']);
   for (const [, id] of script.matchAll(/(?:\$|setLabel|say|setupMeters)\(['"]([\w-]+)['"]/g))
     assert(ids.includes(id) || id === 'backup', 'Missing static ID: ' + id);
-  assert.doesNotMatch(html + script, /再次同传/);
+  assert.doesNotMatch(html + script, /再次同传|切换方向|建议.{0,3}耳机|音诺|aimeeting|双路|充值|积分|套餐|共享时长|专业同传/);
+  assert.equal((html.match(/<a\s/g) || []).length,0);
   const {document, by} = await boot();
   for (const b of document.querySelectorAll('button')) {
     const handler = b.type === 'submit' ? by('dialogForm').onsubmit : b.onclick;
     assert.equal(typeof handler, 'function', 'Unbound button ' + (b.id || b.textContent));
   }
-  for (const el of document.querySelectorAll('input,select'))
+  // locale.js owns this select and is exercised in a browser DOM in flow.cjs.
+  for (const el of document.querySelectorAll('input,select').filter(el => el.id !== 'ui-language'))
     assert.equal(typeof (el.oninput || el.onchange), 'function', 'Unbound field ' + el.id);
   assert.equal(document.querySelectorAll('i[data-icon]').length, 0);
 });
@@ -195,16 +193,18 @@ test('Home initializes without permissions, bogus preferences, demo records or c
   assert.equal(by('from').children.length, 8);
   assert.equal(by('defaultSource').value, 'system');
   assert.equal(query('[data-source="system"]').getAttribute('aria-pressed'), 'true');
-  assert.match(by('sourceHint').textContent, /共享音频/);
+  assert.match(by('sourceHint').textContent, /不开启麦克风/);
   assert.equal(by('launch').textContent, '准备语言');
   assert.equal(by('transcript').textContent, '');
   assert.match(by('recent').textContent, /结束同传后/);
   assert.equal(query('.record'), null);
   assert.equal(state.prepared, null);
-  await click('swap');
+  await fire(by('from'), 'change', 'zh-CN');
   assert.equal(by('from').value, 'zh-CN');
+  assert.equal(by('to').value, 'en-US');
   await fire(by('to'), 'change', 'zh-CN');
-  assert.match(by('prepareStatus').textContent, /仅转写/);
+  assert.equal(by('from').value, 'en-US');
+  assert.match(by('directionHint').textContent, /自动识别，双向互译/);
   await fire(query('[data-page="settings"]'));
   assert(!by('settings').hidden);
   await fire(by('defaultSource'), 'change', 'mic');
@@ -328,7 +328,7 @@ test('No generated speech on timers; pause, resume, save, search, rename, export
   assert.equal(by('transcript').children.length, 1);
   assert.equal(query('.utterance .original').textContent, 'Budget');
   await click('rename');
-  by('dialogContent').querySelector('input').value = '  会议 / 内容  ';
+  by('dialogContent').querySelector('textarea').value = '  会议 / 内容  ';
   await submit();
   assert.equal(by('roomTitle').textContent, '会议 / 内容');
   await click('export');
@@ -391,7 +391,7 @@ test('Floating captions have no source badges, can lock, hide tools, restore and
   assert(!pip.closed);
   assert.doesNotMatch(pip.document.body.textContent, /麦克风|电脑声音|再次同传/);
   await fire(get('lock'));
-  for (const id of ['pause','end','mode','minus','plus','swap']) assert(get(id).disabled);
+  for (const id of ['pause','end','mode','minus','plus']) assert(get(id).disabled);
   assert.equal(get('lock').getAttribute('aria-pressed'), 'true');
   await fire(get('hide'));
   assert(get('tools').hidden);
@@ -401,11 +401,8 @@ test('Floating captions have no source badges, can lock, hide tools, restore and
   await fire(get('captions'));
   assert(!get('tools').hidden && get('pause').disabled);
   await fire(get('lock'));
-  assert.match(get('swap').textContent,/EN → ZH/);
-  await fire(get('swap'));
-  assert.match(get('swap').textContent,/ZH → EN/);
-  assert.match(by('roomMeta').textContent,/简体中文 → 英语/);
-  assert.equal(state.prepared.from,'zh-CN');
+  assert.equal(get('swap'),null);
+  assert.match(by('roomMeta').textContent,/英语 ↔ 简体中文/);
   assert.doesNotMatch(pip.document.body.textContent,/电脑声音|麦克风/);
   await fire(get('mode'));
   assert.equal(get('org').textContent, '');
@@ -416,13 +413,13 @@ test('Floating captions have no source badges, can lock, hide tools, restore and
   assert.equal(by('openPip').textContent,'悬浮字幕');
 });
 
-test('双路互译的每句方向、旧译文回填、历史与 TXT 导出一致', async () => {
+test('同时收音时的每句方向、旧译文回填、历史与 TXT 导出一致', async () => {
   const {state,by,click,query,submit} = await boot();
   await fire(query('[data-source="both"]'));
-  assert.equal(by('twoWay').getAttribute('aria-checked'),'true');
-  assert.match(by('directionHint').textContent,/电脑声音 英语 → 简体中文，麦克风 简体中文 → 英语/);
+  assert.equal(by('twoWay'),null);
+  assert.match(by('directionHint').textContent,/自动识别，双向互译/);
   await click('launch');
-  assert.equal(state.prepared.bidirectional,true);
+  assert.deepEqual({...state.prepared},{from:'en-US',to:'zh-CN'});
   await click('launch');
   assert.match(by('roomMeta').textContent,/英语 ↔ 简体中文/);
   const a = {id:'a',channel:'system',from:'en-US',to:'zh-CN',original:'Thank you.',translation:'',final:true};
@@ -431,16 +428,14 @@ test('双路互译的每句方向、旧译文回填、历史与 TXT 导出一致
   state.emit.line(b);
   assert.match(by('transcript').children[0].textContent,/电脑声音英语 → 简体中文/);
   assert.match(by('transcript').children[1].textContent,/麦克风简体中文 → 英语/);
-  await click('swapLive');
-  assert.match(by('roomMeta').textContent,/电脑声音 简体中文 → 英语.*麦克风 英语 → 简体中文/);
   state.emit.line({...a,translation:'谢谢。'});
   state.emit.line({...a,final:false,original:'Stale'});
   assert.equal(by('transcript').children.length,2);
   assert.match(by('transcript').children[0].textContent,/Thank you\.谢谢。/);
   await click('end');
   await submit();
-  assert(by('swapLive').hidden);
-  assert.equal(by('from').value,'zh-CN');
+  assert.equal(by('swapLive'),null);
+  assert.equal(by('from').value,'en-US');
   assert.equal(by('transcript').children[1].querySelector('.original').lang,'zh-CN');
   assert.equal(by('transcript').children[1].querySelector('.translation').lang,'en-US');
   const [record] = state.saves.values();
@@ -457,54 +452,107 @@ test('双路互译的每句方向、旧译文回填、历史与 TXT 导出一致
   assert.match(query('#records .pair').textContent,/英语 ↔ 简体中文/);
 });
 
-test('单路切换不重复申请录音，切换失败保持方向，支持暂停时切换', async () => {
-  const {state,by,click,query} = await boot();
-  await fire(query('[data-source="mic"]'));
-  await click('launch');
-  await click('launch');
-  assert.equal(by('swapLive').hidden,false);
-  assert.match(by('roomMeta').textContent,/麦克风 英语 → 简体中文/);
-  state.switchError = '切换失败，已恢复原方向。';
-  await click('swapLive');
-  assert.match(by('roomStatus').textContent,/恢复原方向/);
-  assert.match(by('roomMeta').textContent,/麦克风 英语 → 简体中文/);
-  state.switchError = '';
-  let release;
-  state.busy = new Promise(resolve => { release=resolve; });
-  const switching = click('swapLive');
-  assert(by('swapLive').disabled && by('end').disabled && by('pause').disabled);
-  release();
-  await switching;
-  assert.match(by('roomMeta').textContent,/麦克风 简体中文 → 英语/);
-  assert.equal(state.starts.length,1);
-  await click('pause');
-  await click('swapLive');
-  assert.match(by('roomMeta').textContent,/麦克风 英语 → 简体中文/);
-  assert.equal(state.starts.length,1);
-  await click('pause');
-  assert.equal(state.starts.length,2);
+test('同一来源自动反向，允许同句修正语言，标记随原文保留并可筛选', async () => {
+  for (const source of ['system','mic','both']) {
+    const {state,by,click,query,submit} = await boot();
+    await fire(query('[data-source="' + source + '"]'));
+    await click('launch');
+    await click('launch');
+    const channel = source === 'both' ? 'system' : source;
+    const event = {id:'a',channel,from:'en-US',to:'zh-CN',original:'cheap',translation:'',final:false};
+    state.emit.line(event);
+    assert.equal(query('.utterance .original').lang,'en-US');
+    await fire(query('.utterance .mark'));
+    state.emit.line({...event,from:'zh-CN',to:'en-US',original:'请进。',translation:'Come in.',final:true});
+    assert.equal(query('.utterance .original').lang,'zh-CN');
+    assert.equal(query('.utterance .translation').lang,'en-US');
+    assert.equal(query('.utterance .direction').textContent,'简体中文 → 英语');
+    state.emit.line({...event,id:'b',original:'Thank you.',translation:'谢谢。',final:true});
+    assert.equal(by('transcript').children.length,2);
+    assert.equal(state.starts.length,1);
+    await click('end');
+    await submit();
+    const [record] = state.saves.values();
+    assert.equal(record.lines[0].marked,true);
+    assert.equal(record.lines[0].from,'zh-CN');
+    assert.equal(record.lines[1].from,'en-US');
+    await click('onlyMarked');
+    assert.equal(by('transcript').children.length,1);
+    assert.equal(query('.utterance .original').textContent,'请进。');
+    await fire(query('.utterance .mark'));
+    assert.equal(query('.utterance'),null);
+    await click('back');
+    await click('markedFilter');
+    assert.equal(query('#records .record'),null);
+    await click('markedFilter');
+    assert.ok(query('#records .record'));
+  }
 });
 
-test('可选择单向翻译，同语种自动禁用双向并仅转写', async () => {
-  const {state,by,click,query,submit} = await boot();
-  await click('twoWay');
-  assert.equal(state.preferences.bidirectional,false);
+test('忽略旧版单向选择，重复语种迁移为合法互译组合', async () => {
+  const {by,click,state} = await boot({preferences:'{"from":"en-US","to":"en-US","bidirectional":false}'});
+  assert.equal(by('from').value,'en-US');
+  assert.equal(by('to').value,'zh-CN');
   await click('launch');
-  assert.equal(state.prepared.bidirectional,false);
+  assert.deepEqual({...state.prepared},{from:'en-US',to:'zh-CN'});
   await click('launch');
-  assert(by('swapLive').hidden);
-  assert.match(by('roomMeta').textContent,/英语 → 简体中文/);
-  assert.doesNotMatch(by('roomMeta').textContent,/↔/);
+  assert.match(by('roomMeta').textContent,/英语 ↔ 简体中文/);
+  assert.equal(by('swapLive'),null);
+});
+
+test('自动标题不覆盖用户多行标题，延迟生成不会恢复已删除的记录', async () => {
+  for (const action of ['rename','delete','automatic']) {
+    const {state,by,click,query,submit} = await boot();
+    let resolve;
+    const future = new Promise(done => { resolve = done; });
+    state.refine = () => future;
+    await click('launch');
+    await click('launch');
+    state.emit.line({id:'a',original:'Meeting',translation:'会议',final:true});
+    await click('end');
+    await submit();
+    assert.equal(by('roomTitle').textContent,'Meeting');
+    const custom = '第一行\n' + '新的标题'.repeat(120) + '\n最后一行';
+    if (action === 'rename') {
+      await click('rename');
+      const input = by('dialogContent').querySelector('textarea');
+      assert.equal(input.maxLength,undefined);
+      input.value = custom;
+      await submit();
+    } else if (action === 'delete') {
+      await click('delete');
+      await submit();
+    }
+    resolve('自动总结');
+    await turn();
+    if (action === 'delete') {
+      assert.equal(state.saves.size,0);
+      assert.equal(query('.record'),null);
+    } else {
+      const title = action === 'rename' ? custom : '自动总结';
+      assert.equal(by('roomTitle').textContent,title);
+      assert.equal(query('#records .title').textContent,title);
+      assert.equal([...state.saves.values()][0].title,title);
+      assert.equal([...state.saves.values()][0].customTitle,action === 'rename');
+    }
+  }
+});
+
+test('模型失效后能重新准备，保存和回看时明确提示未翻译的字幕', async () => {
+  const {state,by,click,submit,query} = await boot();
+  await click('launch');
+  state.evicted = true;
+  await click('launch');
+  assert.equal(by('launch').textContent,'准备语言');
+  state.evicted = false;
+  await click('launch');
+  await click('launch');
+  state.emit.line({id:'a',original:'Agenda',translation:'',final:true});
   await click('end');
   await submit();
-  await click('twoWay');
-  await fire(by('to'),'change','en-US');
-  assert(by('twoWay').disabled);
-  assert.equal(by('twoWay').getAttribute('aria-checked'),'false');
-  await click('launch');
-  assert.equal(state.prepared.bidirectional,false);
-  assert.equal(by('launch').textContent,'开始转写');
-  await click('launch');
-  assert(by('swapLive').hidden);
-  assert(query('#room [data-mode="translated"]').disabled);
+  assert.equal(by('roomStatus').textContent,'部分字幕未能翻译，已保留原文。');
+  await click('back');
+  await fire(query('#records .record'));
+  assert.equal(by('roomStatus').textContent,'部分字幕未能翻译，已保留原文。');
+  assert.equal(query('.utterance .original').textContent,'Agenda');
 });

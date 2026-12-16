@@ -4,7 +4,6 @@ import SwiftUI
 extension LiveModel {
     var sessionStatus: String {
         switch phase {
-        case .switching: return t("正在切换方向…")
         case .preparing: return t("正在连接…")
         case .stopping: return t("正在停止…")
         case .pausing, .paused: return t("已暂停")
@@ -135,12 +134,12 @@ private struct CaptionHandle: NSViewRepresentable {
     func updateNSView(_ nsView: HandleView, context: Context) {}
 }
 
-private struct FloatingCaptions: View {
+struct FloatingCaptions: View {
     @ObservedObject var model: LiveModel
     let resize: (CGFloat) -> Void
     let setLock: (Bool) -> Void
-    @State private var locked = false
-    @State private var controls = true
+    @State var locked = false
+    @State var controls = true
     @Environment(\.accessibilityReduceTransparency) private var solidBackground
 
     private var modeTitle: String {
@@ -174,7 +173,7 @@ private struct FloatingCaptions: View {
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { resize($0) }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .background(Color(red: 0.039, green: 0.063, blue: 0.122).opacity(solidBackground ? 1 : model.opacity))
+        .background(Color(red: 0.09, green: 0.09, blue: 0.17).opacity(solidBackground ? 1 : model.opacity))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -197,7 +196,7 @@ private struct FloatingCaptions: View {
                     Text(verbatim: original)
                         .font(.system(size: effectiveMode == .original ? size : size * 0.78,
                                       weight: effectiveMode == .original ? .semibold : .regular))
-                        .foregroundStyle(effectiveMode == .original ? Color.white : Color(red: 0.85, green: 0.90, blue: 1))
+                        .foregroundStyle(effectiveMode == .original ? Color.white : Color(red: 0.88, green: 0.86, blue: 1))
                         .lineLimit(effectiveMode == .original ? 3 : 2)
                 }
                 if effectiveMode != .original, !translated.isEmpty {
@@ -246,8 +245,8 @@ private struct FloatingCaptions: View {
 
     private var handle: some View {
         HStack(spacing: 8) {
-            Image(systemName: locked ? "lock.fill" : "circle.grid.2x3.fill")
-                .foregroundStyle(locked ? Color(red: 0.61, green: 0.78, blue: 1) : .white.opacity(0.65))
+            Image(systemName: locked ? "lock.fill" : "line.3.horizontal")
+                .foregroundStyle(locked ? Color(red: 0.74, green: 0.72, blue: 1) : .white.opacity(0.65))
             Text(model.phase == .live ? model.elapsed : model.sessionStatus)
                 .font(.system(size: 12, weight: .medium)).monospacedDigit()
                 .foregroundStyle(.white.opacity(0.88))
@@ -264,16 +263,6 @@ private struct FloatingCaptions: View {
 
     private func displayButtons(expanded: Bool) -> some View {
         HStack(spacing: 4) {
-            if model.isTwoWay {
-                let first = model.reversed ? model.to : model.from
-                let second = model.reversed ? model.from : model.to
-                let arrow = model.source == .both ? " ↔ " : " → "
-                let pair = first.short.uppercased() + arrow + second.short.uppercased()
-                let help = model.t("切换方向") + " · " + model.t(first.label) + arrow + model.t(second.label)
-                button(help, icon: "arrow.left.arrow.right", text: expanded ? pair : nil,
-                       selected: model.reversed) { model.swapDirections() }
-                    .disabled(!model.canEnd)
-            }
             if model.from != model.to {
               button(modeTitle, icon: expanded ? nil : "captions.bubble", text: expanded ? modeTitle : nil) {
                 switch model.mode {
@@ -347,8 +336,8 @@ private struct CaptionToolStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
-        let accent = Color(red: 0.52, green: 0.74, blue: 1)
-        let tint = destructive ? Color(red: 1, green: 0.63, blue: 0.65) : (selected ? accent : Color.white)
+        let accent = Color(red: 0.75, green: 0.71, blue: 1)
+        let tint = destructive ? Color(red: 1, green: 0.66, blue: 0.53) : (selected ? accent : Color.white)
         configuration.label
             .foregroundStyle(tint)
             .background(tint.opacity(configuration.isPressed ? 0.33 : (hovered ? 0.19 : (selected ? 0.18 : 0.07))),

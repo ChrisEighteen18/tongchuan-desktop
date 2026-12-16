@@ -127,3 +127,38 @@ test('双向记录可重开，TXT 保留逐句方向，SRT 合并同时发言且
   assert.match(LiveStore.export({...base,to:'en-US'}),/en-US · 仅转写/);
   assert.doesNotMatch(LiveStore.export(base),/↔|电脑声音|麦克风/);
 });
+
+test('本机标题跟随语种，未安装模型时不下载，用户编辑的长标题和标记保留在 TXT',async t => {
+  const record = structuredClone(base);
+  record.lines = [record.lines[0],{...record.lines[1],original:'上海秋季新品发布会。',
+    translation:'Autumn product launch in Shanghai', from:'zh-CN',to:'en-US',marked:true}];
+  assert.equal(LiveStore.suggestTitle(record),'上海秋季新品发布会');
+  record.titleLanguage = 'en';
+  assert.equal(LiveStore.suggestTitle(record),'Autumn product launch in Shanghai');
+  const manual = ('a'.repeat(140) + '\n\n').repeat(3).trim();
+  let created = 0, destroyed = 0, available = false, response = 'Shanghai autumn launch';
+  window.Summarizer = {availability: async () => available ? 'available' : 'downloadable',
+    create: async options => {
+      assert.equal(options.outputLanguage,'en');
+      created++;
+      return {summarize:async () => response, destroy:() => destroyed++};
+    }};
+  t.after(() => {delete window.Summarizer;});
+  assert.equal(await LiveStore.refineTitle(record),'');
+  assert.equal(created,0);
+  available = true;
+  assert.equal(await LiveStore.refineTitle(record),response);
+  response = 'Shanghai launch 2037';
+  assert.equal(await LiveStore.refineTitle(record),'');
+  assert.equal(destroyed,2);
+  record.customTitle = true;
+  record.title = manual;
+  assert.equal(LiveStore.suggestTitle(record),'');
+  assert.equal(await LiveStore.refineTitle(record),'');
+  assert.equal(created,2);
+  assert.ok(LiveStore.export(record).startsWith(manual + '\n'));
+  assert.match(LiveStore.export(record),/★ 上海/);
+  assert.doesNotMatch(LiveStore.export(record,'srt'),/★/);
+  const zh = {...record,customTitle:false,titleLanguage:'zh',lines:[{original:'壹'.repeat(200)}]};
+  assert.equal([...LiveStore.suggestTitle(zh)].length,20);
+});

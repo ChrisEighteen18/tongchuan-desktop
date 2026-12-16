@@ -18,9 +18,18 @@ enum DomainTests {
 
     static func main() {
         do {
+            try check(TranscriptNormalizer.normalize("The meeting starts at 330 tomorrow afternoon.",language:.en) == "The meeting starts at 3:30 tomorrow afternoon.", "clock after recognition")
+            try check(TranscriptNormalizer.normalize("Meet at 1120 AM.",language:.en) == "Meet at 11:20 AM.", "two-digit clock")
+            for plain in ["Price was 330 this morning", "Flight 1230", "The meeting starts at 396 tomorrow afternoon.", "See you at 330", "We begin at 2026 this evening.", "ID 330 tomorrow afternoon."] {
+                try check(TranscriptNormalizer.normalize(plain,language:.en) == plain, "don't invent a time")
+            }
+            try check(TranscriptNormalizer.normalize(", . Please do not cancel it.",language:.en) == "Please do not cancel it.", "boundary punctuation")
+            try check(TranscriptNormalizer.normalize(".NET",language:.en) == ".NET", "proper names")
+            try check(TranscriptNormalizer.normalize(".50",language:.en) == ".50", "decimal")
             try channelsAndPause()
             try delayedTranslations()
             try switchingAndDirection()
+            try languageCorrections()
             try legacyCompatibility()
             try simultaneousExport()
             try searchAndExport()
@@ -71,6 +80,50 @@ enum DomainTests {
                   "Direction missing after reopening history")
         item.to = item.from
         try check(!item.isTwoWay, "Transcription-only pair must not report two-way translation")
+    }
+
+    private static func languageCorrections() throws {
+        var item = session()
+        item.bidirectional = true
+        let pair = Direction(from: .en, to: .zh)
+        let provisional = item.ingest("Hey", channel: .system, final: false, at: 0.2, direction: pair, revising: true, until: 1.8)!
+        item.lines[0].marked = true
+        try check(item.merge("嗨", for: provisional), "Provisional translation missing")
+        let corrected = item.ingest("会议", channel: .system, final: true, at: 0.4, direction: pair.inverse,
+                                    revising: true, until: 1.5)!
+        try check(item.lines.count == 1 && corrected.id == provisional.id && corrected.marked == true &&
+                  corrected.direction == pair.inverse && corrected.start == 0.4 && corrected.end == 1.5,
+                  "Corrected hypothesis must keep one caption, its bookmark and time range")
+        try check(corrected.translation.isEmpty && !item.merge("late", for: provisional) &&
+                  item.merge("Meeting", for: corrected), "Incorrect language persisted after correction")
+        try check(item.export(.txt, mode: .bilingual).contains("★ 会议") &&
+                  !item.export(.srt, mode: .bilingual).contains("★"), "Wrong bookmark format in export")
+        let next = item.ingest("New", channel: .system, final: false, at: 7, direction: pair, revising: true, until: 8)!
+        let late = item.ingest("迟到的句子", channel: .system, final: true, at: 3, direction: pair.inverse,
+                               revising: true, until: 4.5)!
+        try check(item.latest?.id == next.id && item.lines.map(\.id) == [corrected.id,late.id,next.id] &&
+                  !item.lines[2].isFinal && item.merge("Late sentence", for: late),
+                  "Late insertion overwrote the active row, stole focus or changed history order")
+        let nextFinal = item.ingest("New line", channel: .system, final: true, at: 7, direction: pair,
+                                    revising: true, until: 9)!
+        try check(nextFinal.id == next.id && item.lines.count == 3 && item.lines[1].translation == "Late sentence",
+                  "Final after a delayed insert lost its row")
+        item.lines[1].marked = true
+        let changed = item.ingest("Revised phrase", channel: .system, final: true, at: 3.1, direction: pair,
+                                  revising: true, until: 4.4, replacing: 3.0...4.5)!
+        try check(changed.id == late.id && changed.marked == true && changed.translation.isEmpty &&
+                  item.lines.count == 3 && item.latest?.id == next.id &&
+                  !item.merge("Old route", for: late) && item.merge("修正后的短语", for: changed),
+                  "Revising a weak final lost identity or retained an invalid translation")
+        item.customTitle = true
+        item.title = "..\n../部分:章节\\分隔\n" + String(repeating: "界", count: 300) + "终"
+        let filename = item.exportName(.txt)
+        try check(filename.utf8.count <= 228 && filename.hasSuffix(".txt") && !filename.hasPrefix(".") &&
+                  !filename.contains("\n") && !filename.contains("/") && !filename.contains(":") &&
+                  !filename.contains("\\") && item.export(.txt, mode: .bilingual).hasPrefix(item.title),
+                  "Export filename escaped its directory, or title text was truncated")
+        let roundTrip = try JSONDecoder().decode(SessionRecord.self, from: JSONEncoder().encode(item))
+        try check(roundTrip == item, "Title or bookmark did not round-trip")
     }
 
     private static func legacyCompatibility() throws {

@@ -28,7 +28,7 @@
   let connection;
   function database() {
     if (!window.indexedDB || !window.crypto?.subtle) {
-      throw error('当前窗口不支持安全存储，请从音诺同传启动器打开。');
+      throw error('当前窗口不支持安全存储，请从译澜启动器打开。');
     }
     if (!connection) {
       connection = new Promise((resolve, reject) => {
@@ -42,7 +42,7 @@
         request.onerror = () => reject(request.error);
         request.onblocked = () => {
           blocked = true;
-          reject(error('请关闭其他音诺同传窗口后重试。'));
+          reject(error('请关闭其他译澜窗口后重试。'));
         };
         request.onsuccess = () => {
           const db = request.result;
@@ -165,7 +165,66 @@
     return clock + (precise ? ',' + String(ms % 1000).padStart(3, '0') : '');
   }
 
+  // Use only this record's own text. An installed summarizer may improve the
+  // first title, but opening history must not start a large model download.
+  const titleLanguage = record => record.titleLanguage || window.LingoLocale?.lang || 'zh';
+  const titleLimit = lang => ['zh','ja','ko'].includes(lang) ? 20 : 54;
+  const normalizeTitle = text => String(text ?? '').replace(/\s+/gu, ' ')
+    .replace(/^[\s…。，,.;；:：!?！？、/“”「」『』"*#]+|[\s…。，,.;；:：!?！？、/“”「」『』"*#]+$/gu, '');
+  const greetings = new Set(['你好','大家好','谢谢大家','听得到吗','hello','hello everyone',
+    'thank you','good morning','こんにちは','ありがとう','bonjour','hallo','hola','ciao']);
+  const significant = text => [...text].length >= 4 && /\p{L}/u.test(text) && !greetings.has(text.toLowerCase());
+  function passages(record) {
+    const lang = titleLanguage(record);
+    const lines = [], seen = new Set();
+    for (const line of record.lines) {
+      const useTranslation = (line.to || record.to)?.split('-')[0] === lang && line.translation?.trim();
+      const text = normalizeTitle([...(useTranslation ? line.translation : line.original)].slice(0,500).join(''));
+      if (!significant(text) || seen.has(text.toLowerCase())) continue;
+      seen.add(text.toLowerCase());
+      lines.push(text);
+      if (lines.length === 100) break;
+    }
+    return lines;
+  }
+
   window.LiveStore = class LiveStore {
+    static suggestTitle(record) {
+      if (record.customTitle) return '';
+      const limit = titleLimit(titleLanguage(record));
+      let score = -Infinity, best = '';
+      for (const chunk of passages(record).slice(0,24)) {
+        for (const text of chunk.split(/[。！？；\n]/u).map(normalizeTitle)) {
+          if (!significant(text)) continue;
+          const n = [...text].length;
+          const value = Math.min(n,limit) - Math.floor(Math.max(0,n-limit)/4);
+          if (value > score) { best = text; score = value; }
+        }
+      }
+      if ([...best].length <= limit) return best;
+      let prefix = [...best].slice(0,limit-1).join('');
+      if (limit === 54 && prefix.lastIndexOf(' ') >= limit/2) prefix = prefix.slice(0,prefix.lastIndexOf(' '));
+      return normalizeTitle(prefix) + '…';
+    }
+
+    static async refineTitle(record) {
+      if (record.customTitle || !window.Summarizer) return '';
+      const text = [...passages(record).join('\n')].slice(0,1650).join('');
+      if ([...text].length < 12) return '';
+      const lang = titleLanguage(record);
+      const options = { type:'headline', length:'short', format:'plain-text', outputLanguage:lang };
+      let model;
+      try {
+        if (await window.Summarizer.availability(options) !== 'available') return '';
+        model = await window.Summarizer.create(options);
+        const title = normalizeTitle(await model.summarize(text));
+        if (record.customTitle || [...title].length > titleLimit(lang) || [...title].length < 3 ||
+            title.includes('://') || !/\p{L}/u.test(title) ||
+            (title.match(/\p{N}+/gu) || []).some(n => !text.includes(n))) return '';
+        return title;
+      } catch { return ''; }
+      finally { model?.destroy?.(); }
+    }
     #session = guest;
     #epoch = 0;
     #tail = Promise.resolve();
@@ -253,16 +312,17 @@
           : [original, translated].filter(Boolean).join('\n');
         if (!text) continue;
         const route = (line.from || record.from) + ' → ' + (line.to || record.to);
-        const source = { mic:'麦克风', system:'电脑声音', both:'混合声音' }[line.channel];
-        const label = dual ? '[' + (source ? source + ' · ' : '') + route + '] ' : '';
+        const key = { mic:'麦克风', system:'电脑声音', both:'同时收音' }[line.channel];
+        const source = key && (window.LingoLocale?.t?.(key) || key);
+        const label = (line.marked ? '★ ' : '') + (dual ? '[' + (source ? source + ' · ' : '') + route + '] ' : '');
         lines.push({ start: line.start, end: line.end, text, label });
       }
       lines.sort((a,b) => a.start - b.start);
       if (format === 'txt') {
-        const pair = record.from === record.to ? record.from + ' · 仅转写'
+        const pair = record.from === record.to ? record.from + ' · ' + (window.LingoLocale?.t?.('仅转写') || '仅转写')
           : record.from + (dual ? ' ↔ ' : ' → ') + record.to;
         const rows = lines.map(({start,label,text}) => '[' + stamp(start, false) + '] ' + label + text);
-        return [clean(record.title) + '\n' + pair, ...rows].join('\n\n') + '\n';
+        return [record.title.replace(/\r\n?/g, '\n').trim() + '\n' + pair, ...rows].join('\n\n') + '\n';
       }
       // Merge near-simultaneous lines, preserving the original/translation order
       // without overlapping SRT cues or combining adjacent turns by language.

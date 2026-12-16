@@ -38,7 +38,7 @@ test('local only: refuse unsupported browser, uninstalled language, and failed i
   await assert.rejects(engine.prepare(pair), /本机语音识别/);
   env.SpeechRecognition = Speech;
   Speech.available = async () => 'unavailable';
-  await assert.rejects(engine.prepare(pair), /原文语言/);
+  await assert.rejects(engine.prepare(pair), /所选语言/);
   Speech.available = async () => 'downloadable';
   await assert.rejects(engine.prepare(pair), /未安装完成/);
   assert.equal(seen.installs[0].processLocally, true);
@@ -47,30 +47,23 @@ test('local only: refuse unsupported browser, uninstalled language, and failed i
   await engine.dispose();
 });
 
-test('download requires successful local recheck, no translator for transcription-only', async () => {
-  const { engine, seen, Speech, env } = fixture();
-  let installed = false;
-  Speech.available = async options => {
-    assert.equal(options.processLocally,true);
-    assert.equal(options.langs[0], 'en-US');
-    return installed ? 'available' : 'downloadable';
-  };
-  Speech.install = async () => (installed = true);
+test('only distinct languages can be prepared, and both require a local translator', async () => {
+  const { engine, seen, env } = fixture();
   delete env.Translator;
-  await engine.prepare({ ...pair, to: 'en-GB' });
-  await engine.start('mic');
-  seen.starts[0].result(' Hello ', true);
-  assert.equal(seen.lines[0].original, 'Hello');
-  assert.equal(seen.lines[0].translation, '');
+  await assert.rejects(engine.prepare({ ...pair, to:'en-GB' }), /请选择两种语言/);
+  await assert.rejects(engine.prepare({ ...pair, to:pair.from }), /请选择两种语言/);
+  await assert.rejects(engine.prepare(pair), /本机翻译/);
+  assert.equal(seen.events.length, 0);
   assert.equal(seen.models.length, 0);
+  assert.equal(seen.installs.length, 0);
   await engine.dispose();
 });
 
-test('direct click opens display picker; both tracks mix, no video retained, live power and pause/restart reuse translator', async () => {
+test('direct click opens display picker; distinct tracks, no video retained, live power and pause/restart reuse translators', async () => {
   const { engine, seen } = fixture();
   await engine.prepare(pair);
   assert.equal(seen.events.length, 0);
-  assert.equal(seen.languagePair.targetLanguage, 'zh');
+  assert.deepEqual(seen.models.map(m=>m.options.targetLanguage), ['zh','en']);
   const started = engine.start('both');
   assert.deepEqual(seen.events, ['system']);
   await started;
@@ -78,8 +71,10 @@ test('direct click opens display picker; both tracks mix, no video retained, liv
   assert.equal(seen.display.systemAudio, 'include');
   assert.equal(seen.microphone.video, false);
   assert.equal(seen.devices[0].getVideoTracks()[0].readyState, 'ended');
-  assert.deepEqual(seen.gains.map(x=>x.gain.value), [0.5,0.5]);
-  assert.equal(seen.starts[0].track, seen.contexts[0].mix.stream.getAudioTracks()[0]);
+  assert.equal(seen.gains.length,0);
+  assert.equal(seen.starts.length,4);
+  assert.equal(seen.starts[0].track, seen.devices[0].getAudioTracks()[0]);
+  assert.equal(seen.starts[2].track, seen.devices[1].getAudioTracks()[0]);
   await delay(130);
   assert.deepEqual(seen.levels.slice(0,2), [['system',0.5],['mic',0.5]]);
   const first = seen.starts[0];
@@ -93,9 +88,9 @@ test('direct click opens display picker; both tracks mix, no video retained, liv
   assert.equal(seen.models[0].destroyed, undefined);
   await engine.start('system');
   first.result('discarded', true, 1);
-  seen.starts[1].result('hello', true);
+  seen.starts[4].result('hello', true);
   await engine.stop();
-  assert.equal(seen.models.length, 1);
+  assert.equal(seen.models.length, 2);
   assert.equal(seen.lines.length, 4);
   assert.notEqual(seen.lines[0].id, seen.lines[2].id);
   await engine.dispose();
@@ -147,15 +142,18 @@ test('cancelled chooser closes a late permission grant, no microphone opened', a
 test('late translator creation is destroyed after cancellation and cannot displace the next model', async () => {
   const { engine, Translator } = fixture();
   const late = Promise.withResolvers();
+  const create = Translator.create;
   Translator.create = () => late.promise;
   const prep = assert.rejects(engine.prepare(pair), { name: 'AbortError' });
   await turn();
-  await engine.prepare({ from:'en-US',to:'en-US' });
+  Translator.create = create;
+  await engine.prepare({ from:'en-US',to:'fr-FR' });
   await prep;
   let destroyed = false;
   late.resolve({ destroy() { destroyed = true; } });
   await turn();
   assert.equal(destroyed, true);
+  assert.equal(engine.prepared.to,'fr-FR');
   await engine.dispose();
 });
 
@@ -185,7 +183,11 @@ test('nonfatal speech end restarts using same live audio track, device end close
   first.onerror({error:'no-speech'});
   first.onend();
   await delay(350);
-  assert.equal(seen.starts[1].track, first.track);
+  assert.equal(seen.starts.length,3);
+  assert.equal(seen.starts[2].track, first.track);
+  assert.equal(seen.starts[2].lang, first.lang);
+  first.result('stale',true);
+  assert.equal(seen.lines.length,0);
   seen.devices[0].getAudioTracks()[0].disconnect();
   await turn();
   assert.equal(seen.contexts[0].state, 'closed');
@@ -200,11 +202,13 @@ test('fatal speech error stops instead of switching to remote mode; dispose canc
   seen.starts[0].onerror({ error:'network' });
   await turn();
   assert.match(seen.errors[0], /云端/);
-  assert.equal(seen.starts.length,1);
+  assert.equal(seen.starts.length,2);
   const late = Promise.withResolvers();
   seen.models[0].translate = () => late.promise;
   await engine.start('mic');
-  seen.starts[1].result('old',true);
+  seen.starts[2].result('old',true);
+  seen.starts[3].result('old',true);
+  await turn();
   await engine.dispose();
   late.resolve('不应出现');
   await turn();
@@ -217,7 +221,7 @@ test('unavailable translation never triggers a speech language download', async 
   const { engine, seen, Speech, Translator } = fixture();
   Speech.available = async () => 'downloadable';
   Translator.availability = async () => 'unavailable';
-  await assert.rejects(engine.prepare(pair), /仅转写/);
+  await assert.rejects(engine.prepare(pair), /本机翻译/);
   assert.equal(seen.installs.length,0);
   assert.equal(seen.models.length,0);
   await engine.dispose();
@@ -238,6 +242,7 @@ test('final correction preempts a stalled provisional translation', async () => 
   rec.result('old');
   await delay(250);
   rec.result('new',true);
+  seen.starts[1].result('new',true);
   await turn();
   assert.equal(provisional.aborted, true);
   assert.equal(seen.lines.at(-1).translation,'新');
@@ -286,9 +291,13 @@ test('bidirectional preparation verifies both ASR languages, installs missing sp
   await engine.prepare({from:pair.to,to:pair.from,bidirectional:true});
   assert.equal(engine.prepared.translator,seen.models[1]);
   assert.equal(seen.models.length,2);
-  await engine.prepare(pair);
+  await engine.prepare({...pair,bidirectional:false});
+  assert.equal(engine.prepared.bidirectional,true);
+  assert.equal(engine.prepared.translator,seen.models[0]);
+  assert.ok(seen.models.every(model=>!model.destroyed));
+  assert.equal(seen.models.length,2);
+  await engine.prepare({ ...pair, to:'fr-FR' });
   assert.ok(seen.models.slice(0,2).every(model=>model.destroyed));
-  await assert.rejects(engine.swapDirections(),/双向/);
   await engine.dispose();
 });
 
@@ -298,7 +307,7 @@ test('missing reverse language blocks downloads and capture, including misreport
   await assert.rejects(engine.prepare(conversation), /zh-CN → en-US/);
   Speech.available = async ({langs}) => langs[0] === pair.from ? 'available' : 'downloadable';
   Translator.availability = async ({sourceLanguage}) => sourceLanguage === 'zh' ? 'unavailable' : 'available';
-  await assert.rejects(engine.prepare(conversation),/单向翻译/);
+  await assert.rejects(engine.prepare(conversation),/zh-CN → en-US.*本机翻译/);
   assert.equal(seen.installs.length,0);
   assert.equal(seen.models.length,0);
   Translator.availability = async () => 'available';
@@ -311,38 +320,23 @@ test('missing reverse language blocks downloads and capture, including misreport
   await engine.dispose();
 });
 
-test('same language in conversation mode requires one local ASR model and no translation', async () => {
-  const { engine, seen, env } = fixture();
-  delete env.Translator;
-  await engine.prepare({...conversation,to:pair.from});
-  assert.equal(seen.checks.length,1);
-  assert.equal(engine.prepared.bidirectional,false);
-  await engine.start('both');
-  assert.equal(seen.starts.length,1);
-  seen.starts[0].result('original',true);
-  await assert.rejects(engine.swapDirections(),/双向/);
-  await engine.stop();
-  assert.equal(seen.lines[0].channel,'both');
-  assert.equal(seen.lines[0].from,seen.lines[0].to);
-  assert.equal(seen.lines[0].translation,'');
-  await engine.dispose();
-});
-
-test('two independent tracks use opposite recognizers and a delayed English sentence never blocks Chinese', async () => {
+test('each track supports both languages and a delayed English sentence never blocks Chinese', async () => {
   const { engine, seen } = fixture();
   await engine.prepare(conversation);
   const late = Promise.withResolvers();
   seen.models[0].translate = text => { assert.equal(text,'Time?'); return late.promise; };
   seen.models[1].translate = async text => { assert.equal(text,'三点。'); return 'Three.'; };
   await engine.start('both');
-  const [system, mic] = seen.starts;
+  const [system, systemZh, micEn, mic] = seen.starts;
   assert.equal(system.track,seen.devices[0].getAudioTracks()[0]);
   assert.equal(mic.track,seen.devices[1].getAudioTracks()[0]);
   assert.equal(seen.gains.length,0);
-  assert.deepEqual([system.lang,mic.lang],[pair.from,pair.to]);
+  assert.deepEqual(seen.starts.map(s=>s.lang),[pair.from,pair.to,pair.from,pair.to]);
+  assert.equal(system.track,systemZh.track);
+  assert.equal(mic.track,micEn.track);
   system.result('Time?',true);
   mic.result('三点。',true);
-  await turn();
+  await delay(480);
   assert.equal(seen.lines.length,3);
   const [first,second,reverse] = seen.lines;
   assert.notEqual(first.id,second.id);
@@ -358,120 +352,103 @@ test('two independent tracks use opposite recognizers and a delayed English sent
   assert.ok(seen.models.every(m=>m.destroyed));
 });
 
-test('swap both directions without a new chooser, finalize partials and reject stale recognizer callbacks', async () => {
+test('both sources change direction per sentence with no chooser, and save only one winning candidate per utterance', async () => {
   const { engine, seen } = fixture();
-  await engine.prepare(conversation);
+  await engine.prepare(pair);
   seen.models[0].translate = async text => 'zh:' + text;
   seen.models[1].translate = async text => 'en:' + text;
   await engine.start('both');
-  const [a,b] = seen.starts;
-  a.result('Welcome');
-  b.result('谢谢');
-  const swap = engine.swapDirections();
-  await assert.rejects(engine.swapDirections(),/等待/);
-  const direction = await swap;
-  assert.equal(direction.from,pair.to);
-  assert.equal(engine.reversed,true);
-  assert.equal(engine.prepared.to,pair.from);
-  assert.deepEqual(seen.events,['system','mic']);
-  assert.deepEqual(seen.starts.map(s=>s.lang),[pair.from,pair.to,pair.to,pair.from]);
-  const [c,d] = seen.starts.slice(2);
-  assert.equal(c.track,a.track);
-  assert.equal(d.track,b.track);
-  a.result('ignored',true);
-  b.result('忽略',true);
-  b.onerror({error:'network'});
-  c.result('换向',true);
-  d.result('Yes',true);
+  const [sysEn,sysZh,micEn,micZh] = seen.starts;
+  sysEn.result('way come',false,0,.1);
+  sysZh.result('欢迎大家。',false,0,.93);
+  sysEn.result('way come',true,0,.2);
+  sysZh.result('欢迎大家。',true,0,.96);
+  micZh.result('嗨哦',true,0,.05);
+  micEn.result('Hello',true,0,.97);
+  sysEn.result('Welcome',true,1,.89);
+  sysZh.result('微孔',true,1,.15);
+  micEn.result('she she',true,1,.10);
+  micZh.result('谢谢',true,1,.98);
   await engine.stop();
   const finals = seen.lines.filter(row=>row.final && row.translation);
   assert.equal(finals.length,4);
   assert.equal(new Set(finals.map(row=>row.id)).size,4);
-  assert.deepEqual(finals.map(row=>row.translation).sort(),['zh:Welcome','zh:Yes','en:谢谢','en:换向'].sort());
+  assert.equal(seen.lines[0].id,finals.find(row=>row.original==='欢迎大家。').id);
+  assert.deepEqual(finals.filter(r=>r.channel==='system').map(r=>r.translation).sort(),['zh:Welcome','en:欢迎大家。'].sort());
+  assert.deepEqual(finals.filter(r=>r.channel==='mic').map(r=>r.translation).sort(),['en:谢谢','zh:Hello'].sort());
+  assert.deepEqual(seen.events,['system','mic']);
+  assert.equal(seen.starts.length,4);
   assert.equal(seen.errors.length,0);
-  await engine.start('both');
-  assert.deepEqual(seen.starts.slice(-2).map(s=>s.lang),[pair.to,pair.from]);
-  await engine.stop();
   await engine.dispose();
 });
 
-test('a single microphone or display can change language live or while paused without changing devices', async () => {
+test('a lone microphone or display can change language without manual action, including adjacent turns', async () => {
   for (const source of ['mic','system']) {
     const {engine,seen} = fixture();
-    await engine.prepare(conversation);
+    await engine.prepare(pair);
     await engine.start(source);
-    seen.starts[0].result('Ready?',true);
-    await engine.swapDirections();
-    seen.starts[1].result('好了。',true);
+    const [en,zh] = seen.starts;
+    en.onspeechstart();
+    en.result('Ready?',true);
+    zh.onspeechstart();
+    zh.result('好了。',true);
     assert.deepEqual(seen.events,[source]);
-    assert.equal(seen.starts[0].track,seen.starts[1].track);
+    assert.equal(en.track,zh.track);
     await engine.stop();
     const finalized = seen.lines.filter(row=>row.translation);
     assert.deepEqual(finalized.map(row=>[row.channel,row.from,row.to]),
       [[source,pair.from,pair.to],[source,pair.to,pair.from]]);
-    await engine.swapDirections();
-    assert.equal(engine.reversed,false);
     await engine.start(source);
-    assert.equal(seen.starts[2].lang,pair.from);
+    assert.deepEqual(seen.starts.slice(2).map(s=>s.lang),[pair.from,pair.to]);
     await engine.dispose();
   }
 });
 
-test('concurrent recognition unavailable releases both devices and returns a usable single-source option', async () => {
-  const {engine,seen,Speech} = fixture();
-  const start = Speech.prototype.start;
-  Speech.prototype.start = function(track) {
-    if (seen.starts.length === 1) throw new DOMException('Busy','InvalidStateError');
-    start.call(this,track);
-  };
-  await engine.prepare(conversation);
-  await assert.rejects(engine.start('both'),/单个声音来源/);
-  assert.ok(seen.devices.every(s=>s.getTracks().every(t=>t.readyState === 'ended')));
-  assert.equal(engine.run,null);
-  Speech.prototype.start = start;
-  await engine.start('mic');
-  await engine.swapDirections();
-  assert.equal(seen.starts.at(-1).lang,pair.to);
-  await engine.dispose();
+test('recognition concurrency failure is explicit, releases every device and permits a retry', async () => {
+  for (const [source,limit,reason] of [['mic',1,/两种语言/],['system',1,/两种语言/],['both',2,/两个声音来源/],['both',3,/两个声音来源/]]) {
+    const {engine,seen,Speech} = fixture();
+    const start = Speech.prototype.start;
+    Speech.prototype.start = function(track) {
+      if (seen.starts.length === limit) throw new DOMException('Busy','InvalidStateError');
+      start.call(this,track);
+    };
+    await engine.prepare(pair);
+    await assert.rejects(engine.start(source),reason);
+    assert.ok(seen.devices.every(s=>s.getTracks().every(t=>t.readyState === 'ended')));
+    assert.equal(engine.run,null);
+    Speech.prototype.start = start;
+    await engine.start('mic');
+    assert.deepEqual(seen.starts.slice(-2).map(s=>s.lang),[pair.from,pair.to]);
+    await engine.dispose();
+  }
 });
 
-test('swap startup error rolls back without changing prepared languages and failed rollback shuts down', async () => {
-  const {engine,seen,Speech} = fixture();
-  await engine.prepare(conversation);
-  await engine.start('mic');
-  const start = Speech.prototype.start;
-  Speech.prototype.start = function(track) {
-    if (this.lang === pair.to) throw Error('temporary failure');
-    start.call(this,track);
-  };
-  await assert.rejects(engine.swapDirections(),/已恢复原方向/);
-  assert.equal(seen.starts.at(-1).lang,pair.from);
-  assert.equal(engine.prepared.from,pair.from);
-  assert.equal(engine.reversed,false);
-  assert.equal(seen.errors.length,0);
-  Speech.prototype.start = () => { throw Error('failure'); };
-  await assert.rejects(engine.swapDirections(),/本机识别/);
-  await turn();
-  assert.equal(engine.run,null);
-  assert.equal(seen.errors.length,1);
-  assert.ok(seen.devices.every(s=>s.getTracks().every(t=>t.readyState === 'ended')));
-  await engine.dispose();
-});
-
-test('stop interrupts a pending language change and cannot restart recording', async () => {
+test('stop waits for asynchronous last results and ignores callbacks after a new run', async () => {
   const {engine,seen} = fixture();
-  await engine.prepare(conversation);
+  await engine.prepare(pair);
   await engine.start('mic');
-  const first = seen.starts[0];
-  first.stop = () => {};
-  const swap = assert.rejects(engine.swapDirections(),{name:'AbortError'});
-  const stop = engine.stop();
-  first.onend();
-  await Promise.all([swap,stop]);
-  assert.equal(seen.starts.length,1);
-  assert.equal(engine.prepared.from,pair.from);
+  const [old,other] = seen.starts;
+  old.stop = () => {};
+  other.stop = () => {};
+  old.result('first draft',false,0,.4);
+  const close = engine.stop();
+  assert.equal(engine.stop(), close);
+  other.result('你好，明天见。',true,0,.98);
+  old.onend();
+  other.onend();
+  await close;
+  assert.equal(seen.lines.at(-1).original,'你好，明天见。');
+  assert.equal(seen.lines.at(-1).from,'zh-CN');
+  assert.equal(seen.lines.at(-1).final,true);
+  assert.equal(new Set(seen.lines.map(l=>l.id)).size,1);
   assert.equal(engine.run,null);
   assert.equal(seen.devices[0].getAudioTracks()[0].readyState,'ended');
+  await engine.start('system');
+  const count = seen.lines.length;
+  old.result('too late',true,1);
+  other.onerror({error:'network'});
+  assert.equal(seen.lines.length,count);
+  assert.equal(seen.errors.length,0);
   await engine.dispose();
 });
 
@@ -479,7 +456,7 @@ test('reverse ASR interruption identifies the failed device and only a model err
   const {engine,seen} = fixture();
   await engine.prepare(conversation);
   await engine.start('both');
-  seen.starts[1].onerror({error:'language-not-supported'});
+  seen.starts[3].onerror({error:'language-not-supported'});
   await turn();
   assert.equal(engine.run,null);
   assert.equal(engine.prepared,null);
@@ -488,9 +465,9 @@ test('reverse ASR interruption identifies the failed device and only a model err
   assert.ok(seen.models.every(m=>m.destroyed));
   await engine.prepare(conversation);
   await engine.start('both');
-  seen.starts[2].onerror({error:'aborted'});
+  seen.starts[4].onerror({error:'aborted'});
   await turn();
-  assert.match(seen.errors[1],/电脑声音.*单个声音来源/);
+  assert.match(seen.errors[1],/电脑声音.*两个声音来源/);
   assert.equal(engine.run,null);
   assert.equal(engine.prepared.bidirectional,true);
   await engine.dispose();
@@ -502,7 +479,7 @@ test('empty translation warns once and preserves the original without blocking t
   seen.models[1].translate = async () => ' ';
   await engine.start('both');
   seen.starts[0].result('Yes',true);
-  seen.starts[1].result('好',true);
+  seen.starts[3].result('好',true);
   await engine.stop();
   assert.equal(seen.lines.filter(row=>row.channel==='mic' && row.original==='好' && !row.translation).length,1);
   assert.equal(seen.lines.filter(row=>row.channel==='system' && row.translation).length,1);
@@ -527,5 +504,240 @@ test('screen chooser gets a fresh focus controller before each request and toler
   env.CaptureController = class { setFocusBehavior() { throw Error('unsupported option'); } };
   await engine.start('system');
   assert.equal('controller' in seen.display,false);
+  await engine.dispose();
+});
+
+test('local meeting quality when installed, otherwise continuous dictation; punctuation when available', async () => {
+  for (const meeting of [true,false]) {
+    const {engine,seen,Speech} = fixture();
+    Speech.prototype.quality = 'command';
+    Speech.prototype.unspokenPunctuation = false;
+    let installed = false;
+    Speech.available = async options => {
+      seen.checks.push(options);
+      assert.equal(options.processLocally,true);
+      if (options.quality === 'conversation') return meeting ? 'available' : 'downloadable';
+      assert.equal(options.quality,'dictation');
+      return installed ? 'available' : 'downloadable';
+    };
+    Speech.install = async options => {
+      seen.installs.push(options);
+      assert.equal(options.quality,'dictation');
+      assert.deepEqual([...options.langs],[pair.from,pair.to]);
+      installed = true;
+      return true;
+    };
+    await engine.prepare(pair);
+    await engine.start('both');
+    assert.equal(seen.installs.length,meeting ? 0 : 1);
+    assert.equal(seen.starts.length,4);
+    assert.ok(seen.starts.every(s=>s.unspokenPunctuation && s.quality === (meeting ? 'conversation' : 'dictation')));
+    await engine.dispose();
+  }
+});
+
+test('wrong recognizer script, mixed terms and Chinese/Japanese overlap respect the utterance', async () => {
+  for (const [from,to,text,source] of [
+    ['en-US','zh-CN','请把 AI 模型放到 Windows 上。','zh-CN'],
+    ['zh-CN','en-US','Could you please send 微信 messages tomorrow?','en-US'],
+    ['zh-CN','ja-JP','会議は明日です。','ja-JP'],
+    ['ja-JP','zh-CN','東京大学','ja-JP'],
+    ['ko-KR','zh-CN','새로운 회의 시간은 10시입니다.','ko-KR'],
+    ['zh-CN','en-US','API','zh-CN']
+  ]) {
+    const {engine,seen} = fixture();
+    await engine.prepare({from,to});
+    await engine.start('mic');
+    seen.starts[0].result(text,true);
+    await engine.stop();
+    const row = seen.lines.at(-1);
+    assert.equal(row.from,source);
+    assert.equal(row.to,source === from ? to : from);
+    assert.equal(row.original,text);
+    assert.ok(row.translation);
+    await engine.dispose();
+  }
+});
+
+test('installed detector corrects identical text in a shared script, cancels stale translation and is released', async () => {
+  const {engine,seen,env} = fixture();
+  let destroyed = false;
+  const sentence = 'Le rendez-vous est fixé à quinze heures.';
+  const detector = {
+    async detect(text) {
+      assert.equal(text,sentence);
+      return [{detectedLanguage:'fr',confidence:.97}];
+    },
+    destroy() { destroyed = true; }
+  };
+  env.LanguageDetector = {availability:async ()=>'available',create:async ()=>detector};
+  await engine.prepare({...pair,to:'fr-FR'});
+  const late = Promise.withResolvers();
+  let provisional;
+  seen.models[0].translate = (_, {signal}) => { provisional = signal; return late.promise; };
+  seen.models[1].translate = async () => 'The meeting is set for 3 p.m.';
+  await engine.start('mic');
+  const [en] = seen.starts;
+  en.result(sentence,false);
+  await delay(255);
+  en.result(sentence,true);
+  await engine.stop();
+  assert.equal(provisional.aborted,true);
+  late.resolve('stale');
+  await turn();
+  const last = seen.lines.at(-1);
+  assert.equal(last.from,'fr-FR');
+  assert.equal(last.to,pair.from);
+  assert.equal(last.translation,'The meeting is set for 3 p.m.');
+  assert.equal(last.final,true);
+  assert.equal(last.id,seen.lines[0].id);
+  assert.equal(seen.states.some(s=>s.includes('已保留原文')),false);
+  await engine.dispose();
+  assert.equal(destroyed,true);
+});
+
+test('a detector is not downloaded and unavailable, stalled or weak detection never blocks final captions', async () => {
+  for (const state of ['downloadable','throws','pending','low']) {
+    const {engine,seen,env} = fixture();
+    let created = false;
+    env.LanguageDetector = {
+      availability:async ()=>state === 'downloadable' ? state : 'available',
+      async create() {
+        created = true;
+        return {
+          async detect() {
+            if (state === 'throws') throw Error('unavailable');
+            if (state === 'pending') return new Promise(()=>{});
+            return [{detectedLanguage:'fr',confidence:.46}];
+          },
+          destroy() {}
+        };
+      }
+    };
+    await engine.prepare({...pair,to:'fr-FR'});
+    assert.equal(created,state !== 'downloadable');
+    await engine.start('system');
+    seen.starts[0].result('Welcome to the meeting.',true);
+    await engine.stop();
+    const last = seen.lines.at(-1);
+    assert.equal(last.from,pair.from);
+    assert.ok(last.final && last.translation);
+    await engine.dispose();
+  }
+});
+
+test('late identical alternative is ignored, while a deliberate repetition or separate source is preserved', async () => {
+  const {engine,seen} = fixture();
+  await engine.prepare(pair);
+  await engine.start('both');
+  const [systemEn,systemZh,micEn] = seen.starts;
+  systemEn.result('Hello.',true);
+  micEn.result('Hello.',true);
+  await delay(475);
+  systemZh.result('hello！',true);
+  systemEn.result('Hello.',true,1);
+  await engine.stop();
+  const translated = seen.lines.filter(r=>r.translation);
+  assert.deepEqual(translated.map(r=>r.channel).sort(),['mic','system','system']);
+  assert.equal(new Set(translated.map(r=>r.id)).size,3);
+  assert.equal(seen.translated.length,3);
+  await engine.dispose();
+});
+
+test('one recognizer ending does not turn a late peer final into a second caption', async () => {
+  const {engine,seen} = fixture();
+  await engine.prepare(pair);
+  await engine.start('mic');
+  const [en,zh] = seen.starts;
+  en.result('The next meeting is on Monday',false,0,.96);
+  zh.result('没听',false,0,.1);
+  en.onend();
+  await delay(480);
+  zh.result('没听',true,0,.15);
+  await engine.stop();
+  assert.equal(new Set(seen.lines.map(r=>r.id)).size,1);
+  assert.equal(seen.lines.at(-1).original,'The next meeting is on Monday');
+  assert.ok(seen.lines.at(-1).translation);
+  await engine.dispose();
+});
+
+test('an interim edit followed by an identical final still preempts a stalled older draft', async () => {
+  const {engine,seen} = fixture();
+  await engine.prepare(pair);
+  const pending = Promise.withResolvers();
+  let old;
+  seen.models[0].translate = (text, {signal}) => {
+    if (text === 'confirmed') return Promise.resolve('已确认');
+    old = signal;
+    return pending.promise;
+  };
+  await engine.start('mic');
+  const [en] = seen.starts;
+  en.result('confirm');
+  await delay(250);
+  en.result('confirmed');
+  en.result('confirmed',true);
+  await engine.stop();
+  assert.equal(old.aborted,true);
+  assert.equal(seen.lines.at(-1).translation,'已确认');
+  pending.resolve('迟到');
+  await engine.dispose();
+});
+
+test('an empty final retains the last valid interim and does not swallow the next sentence', async () => {
+  const {engine,seen} = fixture();
+  await engine.prepare(pair);
+  await engine.start('mic');
+  const [en] = seen.starts;
+  en.result('The meeting starts at 3:45.',false,0,.95);
+  en.result('   ',true);
+  en.result('Do not cancel order 4827.',true,1,.96);
+  await engine.stop();
+  const translated = seen.lines.filter(r=>r.final && r.translation);
+  assert.deepEqual(translated.map(row=>row.original),['The meeting starts at 3:45.','Do not cancel order 4827.']);
+  await engine.dispose();
+});
+
+test('delayed language detection commits the sentences on one source in speaking order', async () => {
+  const {engine,seen,env} = fixture();
+  const pending = Promise.withResolvers();
+  const first = 'The first sentence.';
+  const second = 'The second sentence.';
+  const result = [{detectedLanguage:'en',confidence:.95}];
+  env.LanguageDetector = {
+    availability:async ()=>'available',
+    create:async ()=>({
+      async detect(text) { return text === first ? pending.promise : result; },
+      destroy() {}
+    })
+  };
+  await engine.prepare({...pair,to:'fr-FR'});
+  await engine.start('system');
+  const [en,fr] = seen.starts;
+  en.result(first,true,0,.95);
+  fr.result(first,true,0,.2);
+  en.result(second,true,1,.95);
+  fr.result(second,true,1,.2);
+  const close = engine.stop();
+  await turn();
+  pending.resolve(result);
+  await close;
+  assert.deepEqual(seen.lines.filter(r=>r.translation).map(r=>r.original),[first,second]);
+  await engine.dispose();
+});
+
+test('restore missing clock punctuation only for a time of day, never an ID or quantity', async () => {
+  const {engine,seen} = fixture();
+  await engine.prepare(pair);
+  await engine.start('mic');
+  const [en,zh] = seen.starts;
+  const values = ['The meeting starts at 330 tomorrow afternoon.', 'Meet at 1120 AM.', 'Flight 1230', 'Budget was 330 this morning.'];
+  for (const [i,text] of values.entries()) {
+    en.result(text,true,i,.97);
+    zh.result(text,true,i,.2);
+  }
+  await engine.stop();
+  const results = seen.lines.filter(r=>r.translation).map(r=>r.original);
+  assert.deepEqual(results,['The meeting starts at 3:30 tomorrow afternoon.', 'Meet at 11:20 AM.',...values.slice(2)]);
   await engine.dispose();
 });

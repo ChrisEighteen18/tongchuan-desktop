@@ -35,7 +35,9 @@ private final class TestInput: AudioInput {
 @MainActor
 private final class TestRecognizer: Recognizer {
     var channels = Set<Channel>()
-    var locales = [Channel:Locale]()
+    var pair: Direction?
+    var currentRange: ClosedRange<Double>?
+    var routed: (@MainActor (Channel, String, Bool, Direction) -> Void)?
     var text: (@MainActor (Channel, String, Bool) -> Void)?
     var error: (@MainActor (String) -> Void)?
     var waitForCancellation = false
@@ -44,12 +46,13 @@ private final class TestRecognizer: Recognizer {
     var finalText: String?
     let received = Mutex<[Channel]>([])
 
-    func prepare(locales: [Channel:Locale],
-                 onText: @escaping @MainActor (Channel, String, Bool) -> Void,
+    func prepare(channels: Set<Channel>, pair: Direction,
+                 onText: @escaping @MainActor (Channel, String, Bool, Direction) -> Void,
                  onError: @escaping @MainActor (String) -> Void) async throws {
-        self.locales = locales
-        self.channels = Set(locales.keys)
-        text = onText
+        self.pair = pair
+        self.channels = channels
+        routed = onText
+        text = { onText($0, $1, $2, pair) }
         error = onError
         if waitForCancellation { try await Task.sleep(for: .seconds(10)) }
     }
@@ -85,7 +88,7 @@ private final class Fixture {
     init(root: URL, prefs: UserDefaults) {
         guest = RecordStore(directory: root.appendingPathComponent("Guest"))
         let factory = self.factory
-        model = LiveModel(prefs: prefs, guest: guest, input: audio, makeRecognizer: { factory.make() })
+        model = LiveModel(prefs: prefs, guest: guest, input: audio, refineTitle: { _, _ in nil }, makeRecognizer: { factory.make() })
         model.ui = .zh
         model.source = .both
         model.from = .en
@@ -135,7 +138,9 @@ enum LifecycleTests {
         try await interruptions(test)
         try await storageFailure(root: root, prefs: prefs)
         try await translation(root: root,prefs: prefs)
+        try await timeouts(root: root, prefs: prefs)
         try await conversation(root: root,prefs:prefs)
+        try await titles(root: root, prefs: prefs)
         print("PASS LiveModel: audio routing, pause/resume, history, encrypted accounts, no-save, cancellation, errors")
     }
 
@@ -144,15 +149,17 @@ enum LifecycleTests {
         let speech = TestRecognizer()
         let storage = RecordStore(directory:root.appendingPathComponent("translation"))
         var started = false
+        var failedOnce = false
         let language = LanguageService(status:{_,_ in .installed}, installed:{_,_ in
             { text in
                 if text == "Error" { throw CocoaError(.fileReadUnknown) }
+                if text == "Retry", !failedOnce { failedOnce = true; return " " }
                 started = true
                 try await Task.sleep(for:.milliseconds(80))
                 return "译：" + text
             }
         })
-        let m = LiveModel(prefs:prefs,guest:storage,input:input,languages:language,makeRecognizer:{speech})
+        let m = LiveModel(prefs:prefs,guest:storage,input:input,languages:language,refineTitle:{_,_ in nil},makeRecognizer:{speech})
         m.keep = true
         m.from = .en
         m.to = .zh
@@ -165,19 +172,80 @@ enum LifecycleTests {
         speech.text?(.system,"Latest",true)
         speech.text?(.mic,"Error",true)
         speech.text?(.mic,"After",true)
+        speech.text?(.mic,"Retry",true)
+        speech.text?(.mic,"Tail",false)
         m.end()
         try await wait(m,.idle)
         let stored = try storage.read().items.first
-        try check(stored?.lines.map(\.translation) == ["译：Latest","","译：After"] && m.issue != nil,
+        try check(stored?.lines.map(\.translation) == ["译：Latest","","译：After","译：Retry","译：Tail"] && m.issue != nil,
                   "Late partial overwrote final, translation failure lost text or queue failed to drain")
         let unsupported = LanguageService(status:{_,_ in .unsupported},installed:language.installed)
-        let other = LiveModel(prefs:prefs,guest:storage,input:input,languages:unsupported,makeRecognizer:{ speech })
+        let other = LiveModel(prefs:prefs,guest:storage,input:input,languages:unsupported,refineTitle:{_,_ in nil},makeRecognizer:{ speech })
         other.start()
         try await wait(other,.idle)
         try check(other.issue != nil && input.channels.isEmpty, "Unsupported language started recording")
         print("PASS translation queue: partial, final, failure, unsupported, stop with work in flight")
     }
 
+
+    private static func timeouts(root: URL, prefs: UserDefaults) async throws {
+        let input = TestInput()
+        let speech = TestRecognizer()
+        let storage = RecordStore(directory: root.appendingPathComponent("deadlines"))
+        let stalled = LanguageService(status: { _, _ in
+            // The service replies even if Swift has already cancelled the caller.
+            await withCheckedContinuation { result in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { result.resume(returning: .installed) }
+            }
+        }, installed: { _, _ in { _ in "ignored" } }, lookupTimeout: .milliseconds(30))
+        let checkOnly = LiveModel(prefs: prefs, guest: storage, input: input, languages: stalled,
+                                  refineTitle: { _, _ in nil }, makeRecognizer: { speech })
+        checkOnly.from = .en; checkOnly.to = .zh; checkOnly.ui = .zh
+        checkOnly.start()
+        try await wait(checkOnly, .idle)
+        try check(checkOnly.issue?.contains("语言包") == true && input.channels.isEmpty, "Stalled status opened audio")
+
+        let consent = LanguageService(status: { _, _ in .supported }, installed: stalled.installed)
+        let setup = LiveModel(prefs: prefs, guest: storage, input: input, languages: consent,
+                              refineTitle: { _, _ in nil }, makeRecognizer: { speech })
+        setup.start()
+        for _ in 0..<100 where setup.config == nil { try await Task.sleep(for: .milliseconds(5)) }
+        try check(setup.config != nil && input.channels.isEmpty, "Missing pack did not wait for download consent")
+        setup.cancelPreparation()
+        try await wait(setup, .idle)
+        try check(setup.config == nil && setup.issue == nil, "Download cancellation retained a stale session")
+
+        let service = LanguageService(status: { _, _ in .installed }, installed: { _, _ in
+            { text in
+                if text == "Slow" {
+                    await withCheckedContinuation { result in
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { result.resume() }
+                    }
+                }
+                return "translated " + text
+            }
+        }, requestTimeout: .milliseconds(40))
+        let live = LiveModel(prefs: prefs, guest: storage, input: input, languages: service,
+                             refineTitle: { _, _ in nil }, makeRecognizer: { speech })
+        live.keep = true; live.source = .system
+        live.start()
+        try await wait(live, .live)
+        speech.text?(.system, "Slow", true)
+        speech.text?(.system, "Next", true)
+        live.end()
+        try await wait(live, .idle)
+        try check(live.issue != nil && live.selected?.lines.map(\.translation) == ["", "translated Next"],
+                  "Translation timeout blocked the next sentence or dropped the original")
+        live.start()
+        try await wait(live, .live)
+        speech.text?(.system, "New", true)
+        try await Task.sleep(for: .milliseconds(320))
+        try check(checkOnly.idle && checkOnly.current == nil && live.current?.lines.count == 1 &&
+                  live.latestTranslation == "translated New", "A late service result affected a new session")
+        live.end()
+        try await wait(live, .idle)
+        print("PASS deadlines: stalled status, cancelled model setup, stalled translation and late replies")
+    }
 
     private static func conversation(root:URL,prefs:UserDefaults) async throws {
         let storage = RecordStore(directory:root.appendingPathComponent("conversations"))
@@ -189,7 +257,7 @@ enum LifecycleTests {
                 return source.short + ">" + target.short + " " + text
             }
         })
-        let m = LiveModel(prefs:prefs,guest:storage,input:audio,languages:languages,makeRecognizer:{
+        let m = LiveModel(prefs:prefs,guest:storage,input:audio,languages:languages,refineTitle:{_,_ in nil},makeRecognizer:{
             let pipeline = TestRecognizer()
             pipelines.append(pipeline)
             return pipeline
@@ -198,75 +266,125 @@ enum LifecycleTests {
         m.to = .en
         m.source = .both
         m.ui = .zh
-        try check(m.bidirectional && m.inputLanguage(.mic) == .en,"Two-way should be the default")
+        try check(m.isTwoWay, "Different languages must always use both directions")
         m.start()
         try await wait(m,.live)
         let forward = Direction(from:.zh,to:.en)
         let first = pipelines[0]
-        try check(first.locales == [.system:Tongue.zh.speechLocale,.mic:Tongue.en.speechLocale],
-                  "Two sources used the same recognition model")
-        first.text?(.system,"报价",true)
-        first.text?(.mic,"Yes",true)
+        try check(first.channels == [.system, .mic] && first.pair == forward,
+                  "Both sources must listen to the full language pair")
+        try await Task.sleep(for: .milliseconds(70))
+        first.currentRange = 0.01...0.05
+        first.routed?(.system, "报价", true, forward)
+        first.currentRange = nil
+        first.routed?(.mic, "Yes", true, forward.inverse)
         for _ in 0..<30 where m.latestTranslation.isEmpty {try await Task.sleep(for:.milliseconds(5))}
         try check(m.latestTranslation == "en>zh Yes" && m.current?.lines.first?.translation == "",
                   "Slow system translation blocked an independent reply")
         let id = m.current?.id
-        m.swapDirections()
-        m.swapDirections()
-        try await wait(m,.live)
-        try check(m.reversed && m.current?.id == id && pipelines.count == 2 &&
-                  pipelines[1].locales == [.system:Tongue.en.speechLocale,.mic:Tongue.zh.speechLocale],
-                  "Switch did not update both recognizers or started a separate session")
-        first.text?(.system,"stale",true)
-        pipelines[1].text?(.mic,"你好",true)
-        pipelines[1].text?(.system,"Hi",true)
+        first.routed?(.mic, "You", false, forward.inverse)
+        let marked = m.current!.latest!.id
+        m.toggleMark(marked)
+        first.routed?(.mic, "你好", true, forward)
+        first.routed?(.system, "Hi", true, forward.inverse)
+        first.routed?(.system, "Wrong language", true, Direction(from: .de, to: .en))
+        try check(m.current?.id == id && pipelines.count == 1,
+                  "Language change unexpectedly restarted the recording")
         m.togglePause()
         try await wait(m,.paused)
         try check(m.current?.lines.map(\.translation) == ["zh>en 报价","en>zh Yes","zh>en 你好","en>zh Hi"],
-                  "A delayed response or switched route overwrote another speaker")
-        m.swapDirections()
-        try check(!m.reversed && audio.channels.isEmpty, "Switch resumed a paused recording")
+                  "A delayed response, provisional caption or switched route overwrote another speaker")
+        try check(m.current?.lines[0].start == 0.01 && m.current?.lines[0].end == 0.05 &&
+                  m.current?.lines[2].id == marked && m.current?.lines[2].marked == true,
+                  "Recognition time or bookmark lost during direction correction")
+        try check(audio.channels.isEmpty, "Pause did not close both channels")
         m.togglePause()
         try await wait(m,.live)
-        try check(pipelines.last?.locales == first.locales, "Resume ignored current languages")
+        first.text?(.system,"stale",true)
+        try check(pipelines.last?.pair == first.pair, "Resume ignored current languages")
         m.end()
         try await wait(m,.idle)
         let result = try storage.read().items[0]
         try check(result.isTwoWay && result.lines.map(\.direction) == [forward,forward.inverse,forward,forward.inverse]
                   && m.pair(result).contains("↔"),"Saved record lost its route")
+        m.toggleMark(marked)
+        try check(try storage.read().items[0].lines[2].marked == false, "Bookmark removal not persisted")
 
-        m.source = .mic
-        m.start()
-        try await wait(m,.live)
-        pipelines.last?.text?(.mic,"中文",true)
-        m.swapDirections()
-        try await wait(m,.live)
-        try check(pipelines.last?.locales == [.mic:Tongue.en.speechLocale], "Single microphone failed to reverse")
-        pipelines.last?.text?(.mic,"English",true)
-        m.end()
-        try await wait(m,.idle)
-        try check(m.selected?.lines.map(\.translation) == ["zh>en 中文","en>zh English"],"Single source lost previous turn")
+        for source in [Source.system, .mic] {
+            m.source = source
+            m.start()
+            try await wait(m,.live)
+            let channel = source.channels.first!
+            try check(pipelines.last?.channels == [channel] && pipelines.last?.pair == forward, "Wrong source")
+            pipelines.last?.routed?(channel,"中文",true,forward)
+            pipelines.last?.routed?(channel,"English",true,forward.inverse)
+            pipelines.last?.routed?(channel,"下周见",false,forward)
+            pipelines.last?.routed?(channel == .mic ? .system : .mic,"disabled",true,forward)
+            m.end()
+            try await wait(m,.idle)
+            try check(m.selected?.lines.map(\.translation) == ["zh>en 中文","en>zh English","zh>en 下周见"],
+                      "Single source lost or duplicated a turn, or failed to flush the final partial")
+        }
         let oneWay = LanguageService(status:{source,_ in source == .zh ? .installed:.unsupported},installed:languages.installed)
-        let other = LiveModel(prefs:prefs,guest:storage,input:audio,languages:oneWay,makeRecognizer:{TestRecognizer()})
+        let other = LiveModel(prefs:prefs,guest:storage,input:audio,languages:oneWay,refineTitle:{_,_ in nil},makeRecognizer:{TestRecognizer()})
         other.source = .both
         other.start()
         try await wait(other,.idle)
         try check(other.issue?.contains("反向") == true && audio.channels.isEmpty, "Missing reverse model opened audio")
-        other.bidirectional = false
-        other.start()
-        try await wait(other,.live)
-        other.swapDirections()
-        try check(other.inputLanguage(.mic) == .zh && !other.reversed && other.current?.isTwoWay == false,
-                  "One-way fallback did not preserve the original input language")
-        other.end()
-        try await wait(other,.idle)
         other.testSound()
         try await wait(other,.testing)
         audio.level?(.mic,0.5)
         other.stopTest()
         try await wait(other,.idle)
         try check(other.testResult?.contains("电脑声音") == true, "Missing system audio was not diagnosed")
-        print("PASS conversation: independent recognition and translations, same-session switch, mic turns, reverse unavailable, single direction, one silent input")
+        print("PASS conversation: independent recognition and translations, per-source turns, corrections, reverse unavailable, bookmarks, one silent input")
+    }
+
+    private static func titles(root: URL, prefs: UserDefaults) async throws {
+        let storage = RecordStore(directory: root.appendingPathComponent("Titles"))
+        let input = TestInput()
+        let speech = TestRecognizer()
+        var respond: CheckedContinuation<String?, Never>?
+        let m = LiveModel(prefs: prefs, guest: storage, input: input, refineTitle: { _, _ in
+            await withCheckedContinuation { respond = $0 }
+        }, makeRecognizer: { speech })
+        m.from = .en; m.to = .en; m.source = .mic; m.keep = true
+        func record() async throws {
+            respond = nil
+            m.start()
+            try await wait(m, .live)
+            speech.text?(.mic, "Discuss the schedule for next quarter", true)
+            m.end()
+            try await wait(m, .idle)
+            for _ in 0..<100 where respond == nil { try await Task.sleep(for: .milliseconds(5)) }
+            try check(respond != nil && m.selected?.title.isEmpty == false, "No immediate title or local refinement")
+        }
+        func finish() async throws {
+            respond?.resume(returning: "下季度计划")
+            respond = nil
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        try await record()
+        m.toggleMark(m.selected!.lines[0].id)
+        try await finish()
+        try check(try storage.read().items.first?.title == "下季度计划" && m.selected?.lines[0].marked == true,
+                  "Generated title did not preserve bookmarks")
+        try await record()
+        let custom = String(repeating: "我的标题：\n", count: 50) + "结尾"
+        m.saveSelected(title: custom)
+        try await finish()
+        try check(try storage.read().items.first?.title == custom && m.selected?.customTitle == true,
+                  "Manual title overwritten or truncated")
+        try await record()
+        m.deleteSelected()
+        try await finish()
+        try check(try storage.read().items.count == 2, "Late generated title recreated a deleted record")
+        try await record()
+        let previous = m.selected!.title
+        m.changeAccount(nil)
+        try await finish()
+        try check(try storage.read().items.first?.title == previous, "Late title update crossed account reload")
+        print("PASS titles: non-blocking suggestion, manual multiline title, marks, deletion, account reload")
     }
 
     private static func recording(_ test: Fixture) async throws {
@@ -278,7 +396,7 @@ enum LifecycleTests {
               let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16) else {
             throw Failure(description: "Missing session, recognizer or PCM buffer")
         }
-        try check(m.config == nil && first.locales == [.system:Tongue.en.speechLocale,.mic:Tongue.en.speechLocale] &&
+        try check(m.config == nil && first.pair == Direction(from:.en, to:.en) &&
                   first.channels == [.system, .mic] && first.channels == test.audio.channels,
                   "Transcription unexpectedly requested translation or missed a channel")
         m.start()
@@ -371,6 +489,9 @@ enum LifecycleTests {
         try await wait(m, .idle)
         try check(try test.guest.read().items.isEmpty && m.records.isEmpty
                   && m.selected?.lines.first?.original == "Do not save", "Transient history saved or lost")
+        m.toggleMark(m.selected!.lines[0].id)
+        try check(try test.guest.read().items.isEmpty && m.selected?.lines[0].marked == true,
+                  "Bookmarking a transient record wrote it to disk")
         m.keep = true
         m.start()
         try await wait(m, .live)

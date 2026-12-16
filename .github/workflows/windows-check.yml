@@ -1,0 +1,39 @@
+name: Windows desktop checks
+
+on:
+  push:
+    branches: [release/2.0.0]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run engine, storage, localization and interaction tests
+        shell: pwsh
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP/dom" --ignore-scripts --no-fund --no-audit jsdom@22.1.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:NODE_PATH = "$env:RUNNER_TEMP/dom/node_modules"
+          $tests = (Get-ChildItem Windows/tests/*.test.cjs).FullName
+          node --test @tests Windows/tests/flow.cjs
+      - name: Build the native x64 launcher
+        shell: cmd
+        working-directory: Windows/launcher
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          rc /nologo /fo app.res app.rc || exit /b 1
+          cl /nologo /O1 /W4 /utf-8 /MT /DUNICODE /D_UNICODE /Fe:LingoWave.exe launcher.c app.res user32.lib advapi32.lib shell32.lib /link /MACHINE:X64 /SUBSYSTEM:WINDOWS /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /MANIFEST:NO
+      - name: Verify a new desktop window (no audio capture)
+        shell: pwsh
+        run: ./Windows/scripts/smoke.ps1

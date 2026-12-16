@@ -16,9 +16,9 @@ identifier="$(plutil -extract CFBundleIdentifier raw Resources/Info.plist)"
 minimum="$(plutil -extract LSMinimumSystemVersion raw Resources/Info.plist)"
 identity="${SIGN_IDENTITY:--}"
 output="$root/发布包"
-archive="$name-$version-macOS-arm64.zip"
+archive="$binary-$version-macOS-arm64.zip"
 mkdir -p "$output"
-cp 使用说明.txt "$output/使用说明.txt"
+cp 使用说明.txt "$output/LingoWave-使用说明.txt"
 work="$(mktemp -d "$output/.build.XXXXXXXX")"
 app="$work/$name.app"
 contents="$app/Contents"
@@ -41,7 +41,7 @@ install -m 644 Resources/AppIcon.icns Resources/Locales.json "$contents/Resource
 printf '正在构建 %s %s（Apple 芯片，macOS %s）\n' "$name" "$version" "$minimum"
 xcrun --sdk macosx swiftc -swift-version 5 -target "arm64-apple-macos$minimum" \
     -O -whole-module-optimization -parse-as-library -module-name "$binary" \
-    -module-cache-path "$work/ModuleCache" Sources/*.swift -o "$contents/MacOS/$binary"
+    -module-cache-path "${SWIFT_MODULECACHE_PATH:-$work/ModuleCache}" Sources/*.swift -o "$contents/MacOS/$binary"
 
 codesign --force --sign "$identity" --options runtime --timestamp=none \
     --entitlements Resources/Entitlements.plist "$app"

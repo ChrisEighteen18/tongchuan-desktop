@@ -3,9 +3,12 @@
 
   const cancelled = () => new DOMException('操作已取消。', 'AbortError');
   const unsupported = '当前浏览器不支持本机语音识别。请使用最新版桌面 Google Chrome，应用不会切换到云端识别。';
-  const noSpeechPack = '本机无法识别这种原文语言。请更新 Chrome 或更换原文语言。';
-  const noTranslator = '当前 Chrome 不支持这组本机翻译语言。请更换语言，或选择相同语言仅转写。';
-  const concurrentError = '此设备无法同时识别两路声音。请改用单个声音来源，在同传中手动切换翻译方向。';
+  const noSpeechPack = '本机无法识别所选语言。请更新 Chrome 或更换语言。';
+  const noTranslator = '当前 Chrome 不支持这组本机翻译语言。请更换语言。';
+  const concurrentError = '当前设备无法同时运行两种语言的本机识别。请关闭其他语音识别任务，更新 Chrome 后重试。';
+  const dualInputError = '当前设备无法同时识别两个声音来源，请尝试只用电脑声音或麦克风。';
+  const untranslated = '部分字幕未能翻译，已保留原文。';
+  const candidateWait = 420;
   const language = tag => {
     const locale = new Intl.Locale(tag);
     return locale.language === 'zh' && locale.maximize().script === 'Hant' ? 'zh-Hant' : locale.language;
@@ -19,6 +22,7 @@
   function releaseModels(model) {
     model?.translator?.destroy();
     model?.reverseTranslator?.destroy();
+    model?.detector?.destroy();
   }
 
   // Native permission dialogs and model installs aren't always cancellable. A late
@@ -46,22 +50,34 @@
     } finally { clearTimeout(timer); }
   }
 
-  function localRecognition(Speech, from) {
+  function localRecognition(Speech, from, quality) {
     if (!Speech?.available || !Speech.install) throw new Error(unsupported);
     const recognition = new Speech();
     if (!('processLocally' in recognition)) throw new Error(unsupported);
     recognition.processLocally = true;
     if (recognition.processLocally !== true) throw new Error(unsupported);
     recognition.lang = from;
+    if (quality) recognition.quality = quality;
+    if ('unspokenPunctuation' in recognition) recognition.unspokenPunctuation = true;
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
     return recognition;
   }
 
-  async function checkSpeech(Speech, from, signal) {
-    localRecognition(Speech, from);
+  async function speechQuality(Speech, langs, signal) {
+    if (!('quality' in localRecognition(Speech, langs[0]))) return undefined;
+    // Prefer an installed meeting model. Otherwise request the full continuous
+    // dictation model, avoiding an implicit download of a large extra model.
+    const states = await Promise.all(langs.map(lang => watch(Speech.available({
+      langs:[lang], processLocally:true, quality:'conversation'
+    }),signal)));
+    return states.every(state => state === 'available') ? 'conversation' : 'dictation';
+  }
+
+  async function checkSpeech(Speech, from, quality, signal) {
     const options = { langs: [from], processLocally: true };
+    if (quality) options.quality = quality;
     const state = await watch(Speech.available(options), signal);
     if (state === 'available') return null;
     if (state !== 'downloadable' && state !== 'downloading') throw new Error(noSpeechPack);
@@ -72,7 +88,7 @@
     const missing = plans.filter(Boolean);
     if (!missing.length) return;
     status('正在安装本机语音包，首次准备可能需要几分钟…');
-    const options = { langs: missing.flatMap(plan => plan.langs), processLocally: true };
+    const options = { ...missing[0], langs: missing.flatMap(plan => plan.langs) };
     const installed = await watch(Speech.install(options), signal);
     const states = await Promise.all(missing.map(plan => watch(Speech.available(plan), signal)));
     if (!installed || states.some(state => state !== 'available')) {
@@ -82,7 +98,6 @@
 
   async function checkTranslator(from, to, signal) {
     const sourceLanguage = language(from), targetLanguage = language(to);
-    if (sourceLanguage === targetLanguage) return null;
     const api = window.Translator;
     if (!api?.availability || !api.create) throw new Error(noTranslator);
     const pair = { sourceLanguage, targetLanguage };
@@ -92,7 +107,6 @@
   }
 
   async function prepareTranslator(plan, signal, status) {
-    if (!plan) return null;
     const { api, pair, state } = plan;
     if (state !== 'available') status('正在准备本机翻译包…');
     return watch(api.create({
@@ -105,6 +119,75 @@
         });
       }
     }), signal, model => model.destroy());
+  }
+
+  // The optional text detector helps disambiguate languages that share a
+  // script. Only use an already installed model, never require a third download.
+  async function installedDetector(signal) {
+    const api = window.LanguageDetector;
+    if (!api?.availability || !api.create) return null;
+    const request = new AbortController();
+    const stop = () => request.abort();
+    signal.addEventListener('abort', stop, { once:true });
+    const timer = setTimeout(stop, 800);
+    try {
+      if (await watch(api.availability(), request.signal) !== 'available') return null;
+      return await watch(api.create({signal:request.signal}), request.signal, model => model.destroy());
+    } catch { return null; }
+    finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', stop);
+    }
+  }
+
+  // Han characters also occur in Japanese. Keep the recognizer's direction
+  // when scripts overlap. Short acronyms or numbers alone are inconclusive.
+  function writtenRoute(routes, text) {
+    let possible;
+    if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text)) possible = ['ja'];
+    else if (/\p{Script=Hangul}/u.test(text)) possible = ['ko'];
+    else {
+      const han = text.match(/\p{Script=Han}/gu)?.length || 0;
+      const words = text.match(/\p{Script=Latin}{2,}/gu)?.length || 0;
+      if (han && words <= han + 2) possible = ['zh','zh-Hant','ja'];
+      else if (words && !/^[A-Z\d. -]{1,6}$/.test(text)) possible = ['en','fr','de','es','it'];
+      else return null;
+    }
+    const matches = routes.filter(route => possible.includes(route.lang));
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  // Don't ask a language detector to infer the language of a name or number.
+  async function detect(detector, routes, candidate, signal) {
+    const {text} = candidate;
+    if (!detector || !candidate.final || text.length < 8 ||
+        (!/\p{Script=Han}/u.test(text) && text.split(/\s+/).length < 3)) return;
+    try {
+      const [first] = await detector.detect(text, {signal});
+      if (first?.confidence >= 0.85) {
+        candidate.detected = routes.find(route => route.lang === language(first.detectedLanguage));
+      }
+    } catch { /* Script, ASR confidence and stability are still available. */ }
+  }
+
+  function bestMatch(phrase) {
+    let best;
+    for (const candidate of phrase.candidates.values()) {
+      const {lane, text, confidence, final, detected} = candidate;
+      const evidence = writtenRoute(lane.input.routes, text) || detected;
+      const route = evidence || lane.route;
+      // A transcript's language alone does not establish which acoustic model
+      // heard the speaker correctly. Use agreement only to resolve close calls.
+      const agreement = !evidence ? 0 : route === lane.route ? 0.06 : -0.08;
+      const stability = !phrase.closed && phrase.row.from === route.from ? 0.05 : 0;
+      const score = confidence + agreement + stability + (final ? 0.04 : 0) + (candidate.revised ? 0.02 : 0);
+      if (!best || score > best.score) best = {score, route, text};
+    }
+    return best;
+  }
+
+  function normalized(text) {
+    return text.normalize('NFKC').toLowerCase().replace(/[\p{P}\s]/gu,'');
   }
 
   function displayOptions() {
@@ -146,43 +229,39 @@
       this.preparing = null;
       this.run = null;
       this.disposed = false;
-      this.reversed = false;
     }
 
-    async prepare({ from, to, bidirectional = false }) {
+    async prepare({ from, to }) {
       if (this.disposed) throw cancelled();
       if (this.run) throw new Error('请先停止当前的声音采集。');
       this.preparing?.abort();
       this.preparing = null;
-      if (!from || !to) throw new Error('请选择原文语言和译文语言。');
-      this.reversed = false;
-      bidirectional = Boolean(bidirectional && language(from) !== language(to));
-      if (this.prepared?.bidirectional === bidirectional) {
-        if (this.prepared.from === from && this.prepared.to === to) return;
-        if (bidirectional && this.prepared.from === to && this.prepared.to === from) {
-          this.prepared = flip(this.prepared);
-          return;
-        }
+      if (!from || !to || language(from) === language(to)) throw new Error('请选择两种语言。');
+      if (this.prepared?.from === from && this.prepared.to === to) return;
+      if (this.prepared?.from === to && this.prepared.to === from) {
+        this.prepared = flip(this.prepared);
+        return;
       }
       releaseModels(this.prepared);
       this.prepared = null;
       const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
       const request = this.preparing = new AbortController();
       const { signal } = request;
-      const directions = bidirectional ? [[from,to],[to,from]] : [[from,to]];
+      const directions = [[from,to],[to,from]];
       const models = [];
       const status = text => { if (this.preparing === request && !signal.aborted) this.emit.status(text); };
       try {
         status('正在检查本机语言支持…');
         // No capture or downloads until every requested direction is supported.
+        const quality = await speechQuality(Speech, [from,to], signal);
         const plans = await Promise.all(directions.map(async ([source,target]) => {
           try {
             return await Promise.all([
-              checkSpeech(Speech, source, signal), checkTranslator(source, target, signal)
+              checkSpeech(Speech, source, quality, signal), checkTranslator(source, target, signal)
             ]);
           } catch (error) {
-            if (bidirectional && error.name === 'Error') {
-              throw new Error(source + ' → ' + target + ' 方向不可用。' + error.message + ' 也可切换到单向翻译。');
+            if (error.name === 'Error') {
+              throw new Error(source + ' → ' + target + ' 方向不可用。' + error.message);
             }
             throw error;
           }
@@ -196,8 +275,10 @@
           }))
         ]);
         if (signal.aborted) throw cancelled();
-        this.prepared = { Speech, from, to, bidirectional, translator: models[0], reverseTranslator: models[1] };
-        status(bidirectional ? '两种语音及双向翻译已就绪。' : models[0] ? '本机语音与翻译已就绪。' : '本机语音已就绪，将仅显示原文。');
+        const detector = await installedDetector(signal);
+        if (signal.aborted) { detector?.destroy(); throw cancelled(); }
+        this.prepared = { Speech, quality, from, to, bidirectional:true, translator:models[0], reverseTranslator:models[1], detector };
+        status('两种语音及双向翻译已就绪。');
       } catch (error) {
         const aborted = signal.aborted;
         request.abort();
@@ -224,23 +305,15 @@
       if (!window.AudioContext || !navigator.mediaDevices) throw new Error('没有可用的音频设备接口，请在桌面 Chrome 中打开应用。');
       const run = this.run = {
         capture: new AbortController(), output: new AbortController(), streams: [],
-        meters: [], lanes: [], queues: new Map(), ready: false, closing: false, swapping: false,
-        model: this.prepared, testOnly, source, split: !testOnly && source === 'both' && this.prepared.bidirectional
+        meters: [], lanes: [], queues: [], ready: false, closing: false,
+        model: this.prepared, source
       };
       try {
         run.context = new AudioContext({ latencyHint: 'interactive' });
         const awake = run.context.resume();
         awake.catch(quiet);
-        if (!testOnly && !run.split) {
-          run.mix = run.context.createMediaStreamDestination();
-          run.mix.channelCount = 1;
-          run.track = run.mix.stream.getAudioTracks()[0];
-          if (!run.track) throw new Error('无法创建可用的音频轨道。');
-          run.track.addEventListener('ended', () => this._fail(run, '声音处理已中断，请重新开始。'),
-            { once: true, signal: run.capture.signal });
-        }
-        if (source !== 'mic') await this._input(run, 'system', source === 'both');
-        if (source !== 'system') await this._input(run, 'mic', source === 'both');
+        if (source !== 'mic') await this._input(run, 'system');
+        if (source !== 'system') await this._input(run, 'mic');
         await bounded(watch(awake, run.capture.signal), 5000);
         if (run.closing) throw cancelled();
         if (run.context.state !== 'running') throw new Error('声音处理已暂停，请重新点击开始。');
@@ -263,7 +336,7 @@
       }
     }
 
-    async _input(run, kind, dual) {
+    async _input(run, kind) {
       const { signal } = run.capture;
       if (signal.aborted) throw cancelled();
       const system = kind === 'system';
@@ -296,103 +369,64 @@
       analyser.fftSize = 1024;
       node.connect(analyser);
       run.meters.push({ kind, audio, analyser, samples: new Float32Array(analyser.fftSize) });
-      if (run.mix) {
-        const volume = run.context.createGain();
-        volume.gain.value = dual ? 0.5 : 1;
-        analyser.connect(volume);
-        volume.connect(run.mix);
-      }
     }
 
     _openLanes(run, model) {
-      // In conversation mode each input has its own recognizer, language and
-      // translation queue. For one-way interpretation retain the shared mix.
-      const sources = run.split ? run.meters : [{kind:run.source, audio:run.track}];
-      run.lanes = sources.map(({kind, audio}) => {
-        const direction = run.split && kind === 'mic' ? flip(model) : model;
-        const {from, to, translator} = direction;
-        if (translator && !run.queues.has(translator)) {
-          run.queues.set(translator, { translator, jobs:new Map() });
-        }
-        return {channel:kind, track:audio, from, to, queue:run.queues.get(translator), retries:0};
+      // Chrome accepts one language per recognizer. Both listen to the exact
+      // same track. A source owns its own timing and never decides direction.
+      const routes = [model, flip(model)].map(({from, to, translator}) => {
+        const queue = { translator, jobs:new Map() };
+        run.queues.push(queue);
+        return { from, to, lang:language(from), queue };
       });
-      for (const lane of run.lanes) {
-        this._listen(run, lane);
-        if (run.closing) throw cancelled();
-      }
-    }
-
-    // Stop only recognition. Shared display and microphone audio tracks stay
-    // open until the user pauses or ends, so there is no second screen chooser.
-    async swapDirections() {
-      if (this.disposed) throw cancelled();
-      const run = this.run;
-      const old = this.prepared;
-      if (this.preparing || (run && (!run.ready || run.closing || run.swapping || run.testOnly))) {
-        throw new Error('请等待当前操作完成后再切换方向。');
-      }
-      if (!old?.bidirectional) throw new Error('请先准备双向翻译语言。');
-      const next = flip(old);
-      if (run) {
-        run.swapping = true;
-        try {
-          await this._drainLanes(run);
+      for (const input of run.meters) {
+        input.routes = routes;
+        for (const route of routes) {
+          const lane = {input, track:input.audio, route, retries:0};
+          run.lanes.push(lane);
+          this._listen(run, lane);
           if (run.closing) throw cancelled();
-          try {
-            this._openLanes(run, next);
-            run.model = next;
-          } catch (error) {
-            if (run.closing) throw cancelled();
-            await this._drainLanes(run);
-            if (run.closing) throw cancelled();
-            try { this._openLanes(run, old); }
-            catch (failure) {
-              this._fail(run, failure.message);
-              await run.closed;
-              throw failure;
-            }
-            throw new Error('切换失败，已恢复原方向。' + error.message);
-          }
-        } finally { run.swapping = false; }
+        }
       }
-      this.prepared = next;
-      this.reversed = !this.reversed;
-      return {from:next.from, to:next.to};
     }
 
     _listen(run, lane) {
-      if (run.closing || this.run !== run || lane.retiring) return;
+      if (run.closing || this.run !== run) return;
       if (lane.track.readyState !== 'live') throw new Error('音频轨道已停止，请重新开始。');
-      const rec = localRecognition(run.model.Speech, lane.from);
+      const rec = localRecognition(run.model.Speech, lane.route.from, run.model.quality);
+      const limitation = run.source === 'both' ? dualInputError : concurrentError;
       const partials = new Map();
       let committed = 0;
       const active = () => this.run === run && lane.rec === rec && !run.output.signal.aborted;
       lane.rec = rec;
       lane.ended = new Promise(resolve => { lane.resolveEnd = resolve; });
+      let onset;
+      rec.onspeechstart = () => { onset = performance.now(); };
       lane.finalize = () => {
-        for (const row of partials.values()) this._publish(run, lane, row, row.original, true);
+        for (const candidate of partials.values()) {
+          if (!candidate.phrase.closed) this._update(run, candidate, candidate.text, true, candidate.confidence);
+        }
         partials.clear();
       };
       rec.onresult = event => {
         if (!active()) return;
         for (let i = Math.max(event.resultIndex, committed); i < event.results.length; i++) {
           const result = event.results[i];
-          const text = result[0]?.transcript.trim();
+          if (!result) continue;
+          const partial = partials.get(i);
+          const text = result[0]?.transcript.trim() || (result.isFinal && partial?.text);
           if (!text) continue;
           lane.retries = 0;
-          const row = partials.get(i) || {
-            id: crypto.randomUUID(), original: '', translation: '', final: false,
-            channel: lane.channel, from: lane.from, to: lane.to
-          };
+          const candidate = partial || this._candidate(run, lane, text, onset);
           if (result.isFinal) {
             partials.delete(i);
             committed = i + 1;
-          } else partials.set(i, row);
-          this._publish(run, lane, row, text, result.isFinal);
+          } else partials.set(i, candidate);
+          if (!candidate.phrase.closed) this._update(run, candidate, text, result.isFinal, result[0]?.confidence);
         }
       };
       rec.onerror = event => {
-        if (!active() || run.closing || lane.retiring || event.error === 'no-speech') return;
+        if (!active() || run.closing || event.error === 'no-speech') return;
         const message = {
           'audio-capture': '音频输入已中断，请检查声音设备后重试。',
           'not-allowed': '没有本机识别权限，请检查 Chrome 设置。',
@@ -403,9 +437,9 @@
         if (event.error === 'language-not-supported') run.invalid = true;
         // A permission or model error is specific to the affected input.
         // Don't imply unsupported concurrency for those recoverable errors.
-        const detail = message || (run.split ? concurrentError : '本机语音识别中断，请重新开始。');
-        const source = lane.channel === 'mic' ? '麦克风' : '电脑声音';
-        this._fail(run, run.split ? source + ' · ' + detail : detail);
+        const detail = message || limitation;
+        const source = lane.input.kind === 'mic' ? '麦克风' : '电脑声音';
+        this._fail(run, run.source === 'both' ? source + ' · ' + detail : detail);
       };
       const began = performance.now();
       rec.onend = () => {
@@ -413,9 +447,9 @@
         lane.finalize();
         lane.rec = null;
         lane.resolveEnd();
-        if (run.closing || lane.retiring) return;
+        if (run.closing) return;
         lane.retries = performance.now() - began > 8000 ? 0 : lane.retries + 1;
-        if (lane.retries > 4) return this._fail(run, run.split ? concurrentError : '语音服务反复中断，请检查声音来源和本机语言包。');
+        if (lane.retries > 4) return this._fail(run, limitation);
         lane.retryTimer = setTimeout(() => {
           try { this._listen(run, lane); }
           catch (error) { this._fail(run, error.message); }
@@ -425,20 +459,107 @@
       catch {
         lane.rec = null;
         lane.resolveEnd();
-        throw new Error(run.split ? concurrentError : '无法从所选音轨启动本机识别，请更新 Chrome 并重新准备语言。');
+        const failedAt = run.lanes.indexOf(lane);
+        if (failedAt > 0) throw new Error(failedAt > 1 ? dualInputError : concurrentError);
+        throw new Error('无法从所选音轨启动本机识别，请更新 Chrome 并重新准备语言。');
       }
     }
 
-    _publish(run, lane, row, text, final) {
-      const changed = row.original !== text;
+    // Result indices belong to one recognizer and reset on restart. Match
+    // alternatives by active utterance within this input, never by index across
+    // recognizers. A new index on the same lane always starts a new sentence.
+    _candidate(run, lane, text, onset) {
+      const {input} = lane;
+      const current = input.current;
+      if (current && (current.candidates.has(lane) || onset > current.finalAt)) {
+        this._settle(run, input);
+      }
+      const previous = input.previous;
+      if (!input.current && previous && previous.missing === lane && !(onset > previous.ended)
+          && performance.now() - previous.ended < 1000 && normalized(text) === previous.key) {
+        input.previous = null;
+        return {phrase:{closed:true}};
+      }
+      const phrase = input.current ||= {
+        candidates:new Map(),
+        row:{id:crypto.randomUUID(), channel:input.kind, original:'', translation:'', final:false}
+      };
+      const candidate = {lane, phrase};
+      phrase.candidates.set(lane, candidate);
+      return candidate;
+    }
+
+    _update(run, candidate, text, final, confidence) {
+      const {lane, phrase} = candidate;
+      const {input} = lane;
+      candidate.revised ||= Boolean(candidate.text);
+      candidate.text = text;
+      candidate.final = final;
+      candidate.confidence = Number.isFinite(confidence) && confidence >= 0 && confidence <= 1 ? confidence : candidate.confidence ?? 0.5;
+      if (final) {
+        phrase.finalAt ??= performance.now();
+        if (phrase.candidates.size === 2 && [...phrase.candidates.values()].every(c => c.final)) {
+          this._settle(run, input);
+          return;
+        }
+      } else {
+        this._publish(run, phrase.row, bestMatch(phrase), false);
+      }
+      if (phrase.finalAt !== undefined && !run.closing && !phrase.timer) {
+        // Chrome can deliver the same utterance a little later on the other
+        // language. Give it time to finish without delaying live interim text.
+        phrase.timer = setTimeout(() => this._settle(run, input), candidateWait);
+      }
+    }
+
+    _settle(run, input) {
+      const phrase = input.current;
+      if (!phrase) return;
+      input.current = null;
+      clearTimeout(phrase.timer);
+      phrase.closed = true;
+      if (run.output.signal.aborted) return;
+      const candidates = [...phrase.candidates.values()];
+      const previous = input.previous = {
+        missing:run.lanes.find(lane => lane.input === input && !phrase.candidates.has(lane)),
+        ended:performance.now(), key:normalized(bestMatch(phrase).text)
+      };
+      const finish = () => {
+        if (run.output.signal.aborted) return;
+        const winner = bestMatch(phrase);
+        previous.key = normalized(winner.text);
+        this._publish(run, phrase.row, winner, true);
+      };
+      if (!run.model.detector) return finish();
+      const results = candidates.map(c => detect(run.model.detector, input.routes, c, run.output.signal));
+      // Run detection in parallel but commit in the original speaking order.
+      input.resolving = Promise.all([input.resolving, bounded(Promise.all(results), 120)]).then(finish);
+    }
+
+    _publish(run, row, {text, route}, final) {
+      // A missing clock colon is safe to restore only with explicit time context.
+      if (language(route.from) === 'en' && /\d/.test(text)) {
+        text = text.replace(/\b((?:(?:starts?|begins?|ends?|meet|arrives?|leaves?|depart(?:s)?)\s+at|scheduled\s+for|moved\s+to)\s+)(1[0-2]|[1-9])([0-5][0-9])(?=\s+(?:(?:today|tomorrow|this|yesterday|in the)\s+(?:morning|afternoon|evening|night)|[ap]\.?m)\b)/gi, '$1$2:$3');
+      }
+      const changed = row.original !== text || row.from !== route.from;
       if (!changed && row.final === final) return;
-      row.original = text;
-      row.final = final;
-      if (changed) row.translation = '';
+      if (changed || final) {
+        // A corrected direction must invalidate even an identical source text
+        // and any outstanding work in the other translation queue.
+        for (const queue of run.queues) {
+          const active = queue.translating;
+          if (changed) queue.jobs.delete(row.id);
+          if (active?.row === row && (row.from !== route.from || (final && active.original !== text))) {
+            active.request.abort();
+          }
+        }
+        if (changed) row.translation = '';
+      }
+      Object.assign(row, {original:text, final, from:route.from, to:route.to});
       this.emit.line({ ...row });
-      const queue = lane.queue;
-      if (!queue || row.translation || run.output.signal.aborted) return;
-      if (changed && final && queue.translating?.row === row) queue.translating.request.abort();
+      const {queue} = route;
+      if (row.translation || run.output.signal.aborted) return;
+      if (queue.translating?.row === row && queue.translating.original === text && !queue.translating.request.signal.aborted) return;
       queue.jobs.set(row.id, row);
       if (queue.jobs.size > 48) {
         queue.jobs.delete(queue.jobs.keys().next().value);
@@ -455,20 +576,20 @@
           if (!row.final) await new Promise(resolve => setTimeout(resolve, 220));
           if (signal.aborted) return;
           if (!queue.jobs.delete(row.id) || row.translation) continue;
-          const original = row.original;
+          const {original, from} = row;
           const request = new AbortController();
-          queue.translating = { row, request };
+          queue.translating = { row, original, request };
           const abort = () => request.abort();
           signal.addEventListener('abort', abort, { once: true });
           const timer = setTimeout(abort, 6000);
           try {
             const text = await watch(queue.translator.translate(original, { signal: request.signal }), request.signal);
-            if (signal.aborted || row.original !== original) continue;
+            if (signal.aborted || request.signal.aborted || row.original !== original || row.from !== from) continue;
             if (!text.trim()) throw new Error('空译文');
             row.translation = text.trim();
             this.emit.line({ ...row });
           } catch {
-            if (!signal.aborted && row.final && row.original === original) this.emit.status('部分字幕未能翻译，已保留原文。');
+            if (!signal.aborted && row.final && row.original === original && row.from === from) this.emit.status(untranslated);
           } finally {
             queue.translating = null;
             clearTimeout(timer);
@@ -496,15 +617,7 @@
       return run.closed;
     }
 
-    _drainLanes(run) {
-      return Promise.all(run.lanes.map(lane => {
-        if (!lane.draining) lane.draining = this._retire(lane);
-        return lane.draining;
-      }));
-    }
-
     async _retire(lane) {
-      lane.retiring = true;
       clearTimeout(lane.retryTimer);
       if (lane.rec && !this.disposed) {
         try { lane.rec.stop(); } catch { lane.resolveEnd(); }
@@ -521,18 +634,22 @@
     async _stop(run) {
       run.capture.abort();
       clearInterval(run.meterTimer);
-      const draining = this._drainLanes(run);
+      const draining = Promise.all(run.lanes.map(lane => this._retire(lane)));
       for (const stream of run.streams) release(stream);
       for (const { kind } of run.meters) this.emit.level(kind, 0);
-      run.track?.stop();
       const closed = run.context?.close().catch(quiet);
       await draining;
+      for (const input of run.meters) this._settle(run, input);
       if (!this.disposed) {
-        const workers = [...run.queues.values()].map(queue => queue.worker).filter(Boolean);
+        await Promise.all(run.meters.map(input => input.resolving));
+        const workers = run.queues.map(queue => queue.worker).filter(Boolean);
         if (workers.length) await bounded(Promise.all(workers), 2200);
+        if (!this.disposed && run.queues.some(q => q.translating || q.jobs.size)) {
+          this.emit.status(untranslated);
+        }
       }
       run.output.abort();
-      for (const queue of run.queues.values()) queue.jobs.clear();
+      for (const queue of run.queues) queue.jobs.clear();
       if (run.invalid) {
         releaseModels(this.prepared);
         this.prepared = null;

@@ -34,9 +34,9 @@ function mockDevices() {
     }
     stop() { this.onend(); }
     abort() { this.aborted = true; this.onend(); }
-    result(text, isFinal = false, index = 0) {
+    result(text, isFinal = false, index = 0, confidence) {
       const results = [];
-      results[index] = Object.assign([{ transcript: text }], { isFinal });
+      results[index] = Object.assign([{ transcript: text, confidence }], { isFinal });
       this.onresult({ resultIndex: index, results });
     }
   }

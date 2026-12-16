@@ -1,7 +1,7 @@
 // Native, offline tests. Win32 calls are captured instead of invoking any GUI.
 #include <assert.h>
 #include <stdio.h>
-#define INNAIO_TEST
+#define LINGOWAVE_TEST
 #include "launcher.c"
 
 static const WCHAR *program, *browser, *install_root, *registered, *message;
@@ -43,22 +43,22 @@ void *ShellExecuteW(void *owner, const WCHAR *verb, const WCHAR *file, const WCH
     return (void *)(INT_PTR)shell_status;
 }
 int MessageBoxW(void *owner, const WCHAR *text, const WCHAR *title, unsigned style) {
-    assert(!owner && equal(title, L"音诺同传") && style == MB_ICONERROR);
+    assert(!owner && equal(title, L"译澜") && style == MB_ICONERROR);
     message = text;
     return 1;
 }
 
 int main(void) {
-    program = L"C:\\音诺 100% #&🎵\\InnAIOLive.exe";
+    program = L"C:\\译澜 100% #&🎵\\LingoWave.exe";
     install_root = L"D:\\用户 1\\AppData\\Local";
     browser = L"D:\\用户 1\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe";
     page_exists = 1;
     shell_status = 33;
     assert(run_app() == 0 && !message && started == 1);
-    assert(equal(page, L"C:\\音诺 100% #&🎵\\app\\index.html"));
-    assert(equal(argument, L"--app=file:///C:/%E9%9F%B3%E8%AF%BA%20100%25%20%23%26%F0%9F%8E%B5/app/index.html"));
+    assert(equal(page, L"C:\\译澜 100% #&🎵\\app\\index.html"));
+    assert(equal(argument, L"--app=file:///C:/%E8%AF%91%E6%BE%9C%20100%25%20%23%26%F0%9F%8E%B5/app/index.html"));
     install_root = 0;
-    program = L"\\\\?\\D:\\Café\\My version\\InnAIOLive.exe";
+    program = L"\\\\?\\D:\\Café\\My version\\LingoWave.exe";
     registered = browser = L"D:\\My Browser\\CHROME.EXE";
     assert(run_app() == 0 && !message && started == 2);
     assert(equal(argument, L"--app=file:///D:/Caf%C3%A9/My%20version/app/index.html"));
@@ -72,7 +72,7 @@ int main(void) {
     page_exists = 0;
     assert(run_app() && started == 3 && !equal(missing, message));
     page_exists = 1;
-    program = L"\\\\server\\example\\InnAIOLive.exe";
+    program = L"\\\\server\\example\\LingoWave.exe";
     assert(run_app() && started == 3);
     assert(!make_argument(L"C:\\\xd800"));
     static WCHAR huge[limit];

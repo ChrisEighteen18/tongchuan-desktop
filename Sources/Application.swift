@@ -1,16 +1,17 @@
 import AppKit
 import SwiftUI
 import Translation
+import Combine
 
 #if !WINDOW_TESTS
 @main
-enum InnAIOLive {
+enum LingoWave {
     @MainActor static func main() {
         if CommandLine.arguments.contains("--verify-resources") {
             let strings = Strings()
             let valid = Tongue.interfaces.allSatisfy { $0 == .zh || strings.get("个人同传",$0) != "个人同传" }
                 && Bundle.main.url(forResource:"AppIcon",withExtension:"icns") != nil
-            print(valid ? "InnAIO Live · bundle resources OK" : "Bundle resources missing")
+            print(valid ? "LingoWave · bundle resources OK" : "Bundle resources missing")
             exit(valid ? 0 : 1)
         }
         let app = NSApplication.shared
@@ -26,9 +27,10 @@ enum InnAIOLive {
 private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let model = LiveModel()
     private var window: NSWindow!
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    private var languageChange: AnyCancellable?
+    private func buildMenu() {
         let menu = NSMenu()
-        let name = model.t("音诺同传")
+        let name = model.t("译澜")
         let item = menu.addItem(withTitle:name,action:nil,keyEquivalent:"")
         let appMenu = NSMenu(title:name)
         item.submenu = appMenu
@@ -46,21 +48,30 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windows.addItem(withTitle:model.t("关闭窗口"),action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
         NSApp.mainMenu = menu
         NSApp.windowsMenu = windows
+    }
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMenu()
+        languageChange = model.$ui.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else {return}
+            self.buildMenu()
+            self.window.title = self.model.t("译澜")
+            self.model.testResult = nil
+        }
         let host = NSHostingController(rootView: ProductView().environmentObject(model))
         host.sizingOptions = []
         let w = NSWindow(contentViewController:host)
         w.styleMask = [.titled,.closable,.resizable,.miniaturizable]
-        w.title = name
+        w.title = model.t("译澜")
         w.titlebarSeparatorStyle = .none
         w.titleVisibility = .hidden
         w.titlebarAppearsTransparent = true
-        w.backgroundColor = .windowBackgroundColor
+        w.backgroundColor = NSColor(Color.page)
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width:885,height:636)
         w.setContentSize(NSSize(width:1060,height:735))
         w.center()
-        w.setFrameAutosaveName("InnAIOLive.Main")
+        w.setFrameAutosaveName("LingoWave.Main")
         w.delegate = self
         model.mainWindow = w
         window = w
@@ -94,7 +105,7 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ask.addButton(withTitle:model.t("结束并退出"))
             guard ask.runModal() == .alertSecondButtonReturn else {return .terminateCancel}
             model.end()
-        } else if [.pausing,.stopping,.switching].contains(model.phase) {return .terminateCancel}
+        } else if [.pausing,.stopping].contains(model.phase) {return .terminateCancel}
         else {model.cancelPreparation()}
         Task {
             while !model.idle && model.phase != .paused { try? await Task.sleep(for:.milliseconds(100)) }
@@ -110,8 +121,8 @@ struct ProductView: View {
     @EnvironmentObject var m: LiveModel
     var body: some View {
         HStack(spacing:0) {
-            Sidebar().frame(width:205).background(Color(nsColor:.windowBackgroundColor))
-            Divider()
+            Sidebar().frame(width:198)
+            Rectangle().fill(Color.line).frame(width:1)
             VStack(spacing:0) {
                 if let problem = m.issue {
                     HStack(spacing:12) {
@@ -135,9 +146,10 @@ struct ProductView: View {
                         }
                     }
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
-            }.background(Color(nsColor:.controlBackgroundColor))
+            }.background(Color.page)
         }
         .tint(.brand)
+        .foregroundStyle(Color.ink)
         .environment(\.locale,m.ui.speechLocale)
         .sheet(isPresented:$m.showAccount) { AccountForm().environmentObject(m) }
         .alert(m.t("结束本次同传？"),isPresented:$m.showEnd) {

@@ -7,7 +7,7 @@ import hashlib
 import subprocess
 
 root = Path(__file__).resolve().parent
-exe = root / "InnAIOLive.exe"
+exe = root / "LingoWave.exe"
 with TemporaryDirectory() as tmp:
     test = Path(tmp) / "paths"
     subprocess.run(["clang", "-fshort-wchar", "-O2", "-Wall", "-Wextra", "-Werror",

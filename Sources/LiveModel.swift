@@ -14,12 +14,18 @@ protocol AudioInput: AnyObject {
 }
 extension AudioCapture: AudioInput {}
 protocol Recognizer: AnyObject, Sendable {
-    @MainActor func prepare(locales: [Channel:Locale],
-                 onText: @escaping @MainActor (Channel, String, Bool) -> Void,
+    @MainActor var currentRange: ClosedRange<Double>? { get }
+    @MainActor var replacingRange: ClosedRange<Double>? { get }
+    @MainActor func prepare(channels: Set<Channel>, pair: Direction,
+                 onText: @escaping @MainActor (Channel, String, Bool, Direction) -> Void,
                  onError: @escaping @MainActor (String) -> Void) async throws
     func append(_ channel: Channel, _ buffer: AVAudioPCMBuffer)
     @MainActor func finish() async
     @MainActor func cancel() async
+}
+extension Recognizer {
+    @MainActor var currentRange: ClosedRange<Double>? { nil }
+    @MainActor var replacingRange: ClosedRange<Double>? { nil }
 }
 extension SpeechPipeline: Recognizer {}
 
@@ -27,33 +33,27 @@ struct LanguageService {
     typealias Translate = @MainActor (String) async throws -> String
     let status: (Tongue,Tongue) async -> LanguageAvailability.Status
     let installed: (Tongue,Tongue) -> Translate
+    var lookupTimeout: Duration = .seconds(18)
+    var requestTimeout: Duration = .seconds(5)
     static let system = Self(status:{ from,to in
-        await LanguageAvailability().status(from:from.translationLanguage,to:to.translationLanguage)
+        await TranslationProvider.status(from:from,to:to)
     },installed:{ from,to in
-        let session = TranslationSession(installedSource:from.translationLanguage,target:to.translationLanguage)
+        let session = TranslationProvider.installed(from:from,to:to)
         return { text in try await session.translate(text).targetText }
     })
 }
 
 @MainActor
 final class LiveModel: ObservableObject {
+    typealias TitleRefiner = @MainActor (SessionRecord, Tongue) async -> String?
     enum Page { case home, history, detail, settings }
-    enum Phase { case idle, checking, testing, languages, preparing, live, pausing, paused, switching, stopping }
+    enum Phase { case idle, checking, testing, languages, preparing, live, pausing, paused, stopping }
     @Published var page: Page = .home
     @Published private(set) var phase: Phase = .idle
     @Published var source: Source { didSet { prefs.set(source.rawValue, forKey:"input"); testResult = nil } }
     @Published var from: Tongue { didSet { prefs.set(from.rawValue, forKey:"from") } }
     @Published var to: Tongue { didSet { prefs.set(to.rawValue, forKey:"to") } }
-    @Published var bidirectional: Bool { didSet { prefs.set(bidirectional, forKey:"bidirectional") } }
-    @Published private(set) var reversed = false
-    var isTwoWay: Bool { bidirectional && from != to }
-    // Two inputs have opposite roles. With one input the same speaker button controls both turns.
-    private func route(_ ch: Channel) -> Direction {
-        let pair = Direction(from:from,to:to)
-        let second = source == .both && ch == .mic
-        return isTwoWay && (second != reversed) ? pair.inverse : pair
-    }
-    func inputLanguage(_ ch: Channel) -> Tongue { route(ch).from }
+    var isTwoWay: Bool { from != to }
     @Published var ui: Tongue { didSet { prefs.set(ui.rawValue, forKey:"ui") } }
     @Published var mode: CaptionMode { didSet { prefs.set(mode.rawValue, forKey:"caption") } }
     @Published var fontSize: Double { didSet { prefs.set(fontSize, forKey:"fontSize") } }
@@ -96,6 +96,8 @@ final class LiveModel: ObservableObject {
     private var savedSeconds = 0.0
     private var seen = Set<Channel>()
     private let languages: LanguageService
+    private let refineTitle: TitleRefiner
+    private var titleWorkers = [UUID: Task<Void, Never>]()
     private var directionsToPrepare: [Direction] = []
     private var translators: [Direction:LanguageService.Translate] = [:]
     private var pending: [Direction:[Caption]] = [:]
@@ -106,9 +108,11 @@ final class LiveModel: ObservableObject {
 
     init(prefs: UserDefaults = .standard, guest: RecordStore = RecordStore(),
          input: AudioInput? = nil, languages: LanguageService = .system,
+         refineTitle: @escaping TitleRefiner = { await RecordTitle.refine($0, ui: $1) },
          makeRecognizer: @escaping () -> Recognizer = { SpeechPipeline() }) {
         self.prefs = prefs
         self.languages = languages
+        self.refineTitle = refineTitle
         self.input = input ?? AudioCapture()
         self.makeRecognizer = makeRecognizer
         self.guest = guest
@@ -116,7 +120,6 @@ final class LiveModel: ObservableObject {
         source = Source(rawValue:prefs.string(forKey:"input") ?? "") ?? .system
         from = Tongue(rawValue:prefs.string(forKey:"from") ?? "") ?? .en
         to = Tongue(rawValue:prefs.string(forKey:"to") ?? "") ?? .zh
-        bidirectional = prefs.object(forKey:"bidirectional") as? Bool ?? true
         let system = Locale.preferredLanguages.first?.prefix(2) ?? "zh"
         ui = Tongue(rawValue:prefs.string(forKey:"ui") ?? "") ?? Tongue.interfaces.first { $0.short == system } ?? .en
         mode = CaptionMode(rawValue:prefs.string(forKey:"caption") ?? "") ?? .bilingual
@@ -132,6 +135,8 @@ final class LiveModel: ObservableObject {
     }
     func changeAccount(_ vault: LocalVault?) {
         guard idle else { return }
+        for worker in titleWorkers.values { worker.cancel() }
+        titleWorkers.removeAll()
         account = vault?.account
         storage = vault.map { RecordStore(directory:$0.directory,suffix:"sealed",seal:$0.seal,open:$0.open) } ?? guest
         selected = nil
@@ -149,15 +154,58 @@ final class LiveModel: ObservableObject {
     }
     func select(_ item: SessionRecord) {
         guard idle else { return }
-        selected = item
+        selected = records.first { $0.id == item.id } ?? item
         page = .detail
     }
     func saveSelected(title: String) {
         guard var new = selected else { return }
         let name = title.trimmingCharacters(in:.whitespacesAndNewlines)
-        if !name.isEmpty { new.title = String(name.prefix(120)) }
-        do { try storage.write(new); selected = new; upsert(new) }
-        catch { issue = t("记录保存失败，请检查磁盘空间或导出文本。") }
+        guard !name.isEmpty else { return }
+        let archived = records.contains { $0.id == new.id }
+        if archived || name != new.title {
+            new.title = name
+            new.customTitle = true
+            titleWorkers.removeValue(forKey: new.id)?.cancel()
+        }
+        do {
+            try storage.write(new)
+            selected = new
+            upsert(new)
+            if !archived && new.customTitle != true { requestTitle(for: new) }
+        } catch { issue = t("记录保存失败，请检查磁盘空间或导出文本。") }
+    }
+    private func requestTitle(for record: SessionRecord) {
+        let id = record.id
+        let owner = account
+        titleWorkers[id] = Task { [weak self, refineTitle, ui] in
+            let name = await refineTitle(record, ui)
+            guard let self, !Task.isCancelled, self.account == owner else { return }
+            self.titleWorkers[id] = nil
+            // Merge only the title. A user may have edited, bookmarked, deleted or
+            // switched accounts while the local model was running.
+            guard let name, !name.isEmpty, var live = self.records.first(where: { $0.id == id }),
+                  live.customTitle != true, name != live.title,
+                  FileManager.default.fileExists(atPath: self.storage.file(id).path) else { return }
+            live.title = name
+            guard (try? self.storage.write(live)) != nil else { return }
+            self.upsert(live)
+            if self.selected?.id == id { self.selected = live }
+        }
+    }
+    func toggleMark(_ id: UUID) {
+        if let index = current?.lines.lastIndex(where: { $0.id == id }) {
+            let marked = current?.lines[index].marked == true
+            current?.lines[index].marked = !marked
+            checkpoint()
+            return
+        }
+        guard var record = selected, let index = record.lines.lastIndex(where: { $0.id == id }) else { return }
+        record.lines[index].marked = record.lines[index].marked != true
+        if records.contains(where: { $0.id == record.id }) {
+            do { try storage.write(record); upsert(record) }
+            catch { issue = t("记录保存失败，请检查磁盘空间或导出文本。"); return }
+        }
+        selected = record
     }
     private func upsert(_ item: SessionRecord) {
         if let i = records.firstIndex(where: { $0.id == item.id }) { records[i] = item }
@@ -167,6 +215,7 @@ final class LiveModel: ObservableObject {
         guard let id = selected?.id else { return }
         do {
             try storage.remove(id)
+            titleWorkers.removeValue(forKey: id)?.cancel()
             records.removeAll { $0.id == id }
             selected = nil
             page = .history
@@ -175,7 +224,7 @@ final class LiveModel: ObservableObject {
     func export(_ record: SessionRecord, _ format: SessionRecord.Format, mode: CaptionMode) {
         let save = NSSavePanel()
         save.allowedContentTypes = [UTType(filenameExtension:format.rawValue) ?? .plainText]
-        save.nameFieldStringValue = record.title.replacingOccurrences(of:"/",with:"-").replacingOccurrences(of:":",with:"-") + "." + format.rawValue
+        save.nameFieldStringValue = record.exportName(format)
         save.canCreateDirectories = true
         guard save.runModal() == .OK, let url = save.url else {return}
         do { try record.export(format,mode:mode,label:t).write(to:url,atomically:true,encoding:.utf8) }
@@ -244,7 +293,6 @@ final class LiveModel: ObservableObject {
         testResult = nil
         savedSeconds = 0
         savingError = false
-        reversed = false
         translators.removeAll()
         elapsed = "00:00"
         let id = UUID()
@@ -255,7 +303,7 @@ final class LiveModel: ObservableObject {
         }
         phase = .languages
         let forward = Direction(from:from,to:to)
-        directionsToPrepare = isTwoWay ? [forward,forward.inverse] : [forward]
+        directionsToPrepare = [forward, forward.inverse]
         prepareNext(id)
     }
     private func prepareNext(_ id:UUID) {
@@ -265,19 +313,18 @@ final class LiveModel: ObservableObject {
             return
         }
         action = Task {
-            let timeout = Task {
-                do { try await Task.sleep(for:.seconds(18)) } catch { return }
-                if token == id && phase == .languages && config == nil && directionsToPrepare.first == pair {
-                    fail("翻译语言包未准备好，请检查网络后重试，或选择相同语言仅转写。",id)
-                }
+            let status = await ServiceDeadline.value(upTo: languages.lookupTimeout) { [languages] in
+                await languages.status(pair.from, pair.to)
             }
-            let status = await languages.status(pair.from,pair.to)
-            timeout.cancel()
-            guard id == token else {return}
+            guard id == token, !Task.isCancelled else { return }
+            guard let status else {
+                fail("翻译语言包未准备好，请检查网络后重试，或选择相同语言仅转写。", id)
+                return
+            }
             switch status {
             case .installed: ready(pair,id)
-            case .supported: config = .init(source:pair.from.translationLanguage,target:pair.to.translationLanguage)
-            default: fail(pair.from == from ? "此语言组合暂不可用。请更换语言，或选择相同语言仅转写。" : "反向翻译暂不可用。请关闭双向互译或更换语言。",id)
+            case .supported: config = TranslationProvider.configuration(for: pair)
+            default: fail(pair.from == from ? "此语言组合暂不可用。请更换语言，或选择相同语言仅转写。" : "反向翻译暂不可用。请更换语言组合。",id)
             }
         }
     }
@@ -303,14 +350,18 @@ final class LiveModel: ObservableObject {
     private func beginRecording(_ id: UUID) {
         phase = .preparing
         let pipeline = makeRecognizer()
-        // Freeze the mapping for this recognizer so a late final cannot change direction.
-        let routes = Dictionary(uniqueKeysWithValues:source.channels.map { ($0,route($0)) })
+        // Audio offsets restart on each resume. Do not include pauses or time spent
+        // waiting for the speech service to finish flushing a segment.
+        let pair = Direction(from: from, to: to)
+        let channels = source.channels
+        let base = savedSeconds
         speech = pipeline
         action = Task {
             do {
-                try await pipeline.prepare(locales:routes.mapValues { $0.from.speechLocale },
-                    onText: { [weak self] ch,text,final in
-                        if let direction = routes[ch] {self?.received(ch,text,final,id,direction)}
+                try await pipeline.prepare(channels: channels, pair: pair,
+                    onText: { [weak self] ch, text, final, direction in
+                        guard channels.contains(ch), direction == pair || direction == pair.inverse else { return }
+                        self?.received(ch, text, final, id, direction, base)
                     },
                     onError: { [weak self] error in self?.fail(error,id) })
                 guard token == id else { await pipeline.cancel(); return }
@@ -342,10 +393,18 @@ final class LiveModel: ObservableObject {
         else if phase != .pausing && phase != .stopping { cancelPreparation() }
         if floating { closeFloating() }
     }
-    private func received(_ channel:Channel,_ text:String,_ final:Bool,_ id:UUID,_ direction:Direction) {
-        guard token == id else {return}
-        let time = now
-        if let line = current?.ingest(text,channel:channel,final:final,at:time,direction:direction), !line.ready { enqueue(line) }
+    private func received(_ channel: Channel, _ text: String, _ final: Bool,
+                          _ id: UUID, _ direction: Direction, _ base: Double) {
+        guard token == id else { return }
+        let clock = now
+        let range = speech?.currentRange
+        let start = range.map { min(clock, base + max(0, $0.lowerBound)) } ?? clock
+        let end = range.map { min(clock, base + max(0, $0.upperBound)) }
+        let replacing = speech?.replacingRange.map { (base + max(0, $0.lowerBound))...(base + max(0, $0.upperBound)) }
+        guard let line = current?.ingest(text, channel: channel, final: final, at: start,
+                                         direction: direction, revising: true, until: end, replacing: replacing) else { return }
+        pending[direction.inverse]?.removeAll { $0.id == line.id }
+        if !line.ready { enqueue(line) }
     }
     // One queue per direction. A slow translation of the other speaker never blocks this one.
     private func enqueue(_ line: Caption) {
@@ -362,23 +421,26 @@ final class LiveModel: ObservableObject {
                 }
                 guard generation == translationGeneration, let request = pending[direction]?.first else {return}
                 pending[direction]?.removeFirst()
-                do {
-                    let response = try await translator(request.original)
-                    guard generation == translationGeneration else {return}
-                    current?.merge(response,for:request)
-                } catch {
-                    if generation == translationGeneration, request.isFinal {
-                        issue = t("部分内容未能翻译，已保留原文。")
+                for attempt in 0..<(request.isFinal ? 2 : 1) {
+                    guard generation == translationGeneration, !Task.isCancelled,
+                          let live = current?.lines.last(where: { $0.id == request.id }),
+                          live.direction == direction, !live.ready,
+                          live.original == request.original else { break }
+                    let timeout = request.isFinal ? languages.requestTimeout : min(languages.requestTimeout, .seconds(2))
+                    let response = await ServiceDeadline.value(upTo: timeout) {
+                        try await translator(request.original).trimmingCharacters(in: .whitespacesAndNewlines)
                     }
+                    guard generation == translationGeneration, !Task.isCancelled else { return }
+                    if let response, !response.isEmpty {
+                        current?.merge(response, for:request)
+                        break
+                    }
+                    if attempt == 1 { issue = t("部分内容未能翻译，已保留原文。") }
                 }
             }
         }
     }
-    func swapDirections() {
-        guard isTwoWay, canEnd, !showEnd else {return}
-        if phase == .paused {reversed.toggle()}
-        else {stop(pause:true,swap:true)}
-    }
+
     func togglePause() {
         if phase == .live { stop(pause:true) }
         else if phase == .paused {
@@ -389,9 +451,9 @@ final class LiveModel: ObservableObject {
     }
     func requestEnd() { if canEnd {showEnd = true} }
     func end() { if canEnd {stop(pause:false)} }
-    private func stop(pause:Bool,swap:Bool = false) {
+    private func stop(pause:Bool) {
         showEnd = false
-        phase = swap ? .switching : (pause ? .pausing : .stopping)
+        phase = pause ? .pausing : .stopping
         if !pause { panel.hide(); floating = false }
         timer?.cancel()
         savedSeconds = now
@@ -404,31 +466,28 @@ final class LiveModel: ObservableObject {
             await speech?.finish()
             speech = nil
             token = UUID()
+            let unfinished = current?.lines.filter { !$0.isFinal && !$0.ready } ?? []
             current?.finalize()
+            for var line in unfinished { line.finalize(); enqueue(line) }
             if let activity { ProcessInfo.processInfo.endActivity(activity); self.activity = nil }
-            if swap {
-                // Keep both translation queues alive until the old speaker's last line arrives.
-                checkpoint()
-                reversed.toggle()
-                beginRecording(token)
-                return
-            }
             for _ in 0..<50 where !translationWorkers.isEmpty { try? await Task.sleep(for:.milliseconds(100)) }
             if !translationWorkers.isEmpty { issue = t("部分内容未能翻译，已保留原文。") }
             translationGeneration = UUID()
             for task in translationWorkers.values {task.cancel()}
             translationWorkers.removeAll()
             pending.removeAll()
+            if !pause, let record = current, let name = RecordTitle.suggest(record, ui: ui) {
+                current?.title = name
+            }
             let saved = checkpoint()
             if pause { phase = .paused; return }
             if let item = current, !item.lines.isEmpty {
-                if saved { upsert(item) }
+                if saved { upsert(item); requestTitle(for: item) }
                 selected = item
                 page = .detail
             } else { issue = t("未识别到说话声，没有生成记录。"); page = .home }
             current = nil
             translators.removeAll()
-            reversed = false
             phase = .idle
         }
     }

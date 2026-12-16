@@ -15,13 +15,13 @@ private enum CaptureFailure: LocalizedError {
         case .noSource:
             return "请先选择电脑声音或麦克风。"
         case .microphonePermission:
-            return "请在“系统设置 → 隐私与安全性 → 麦克风”中允许音诺同传使用麦克风，然后重试。"
+            return "请在“系统设置 → 隐私与安全性 → 麦克风”中允许译澜使用麦克风，然后重试。"
         case .missingMicrophone:
             return "没有可用的麦克风。请在“系统设置 → 声音 → 输入”中选择可用设备。"
         case .microphoneStart:
             return "无法启动麦克风。请检查默认输入设备和麦克风权限，然后重试。"
         case .displayPermission:
-            return "请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中允许音诺同传采集电脑声音，按系统提示重新打开应用。"
+            return "请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中允许译澜采集电脑声音，按系统提示重新打开应用。"
         case .missingDisplay:
             return "未检测到可用显示器。请连接或唤醒显示器，或改用麦克风。"
         case .systemStart:
@@ -119,9 +119,9 @@ private final class CapturePipe: NSObject, SCStreamOutput, SCStreamDelegate, @un
         var levels: [Channel: Double] = [:]
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
-    private let microphoneQueue = DispatchQueue(label: "innaio.live.mic", qos: .userInitiated)
+    private let microphoneQueue = DispatchQueue(label: "lingowave.live.mic", qos: .userInitiated)
     private let micSlots = DispatchSemaphore(value: 16)
-    let systemQueue = DispatchQueue(label: "innaio.live.system", qos: .userInitiated)
+    let systemQueue = DispatchQueue(label: "lingowave.live.system", qos: .userInitiated)
     private let push: @Sendable (Channel, AVAudioPCMBuffer) -> Void
     private let report: @MainActor (String) -> Void
 
@@ -170,7 +170,9 @@ private final class CapturePipe: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private func deliver(_ buffer: AVAudioPCMBuffer, channel: Channel) {
         let level = CapturePCM.level(buffer)
         let active = state.withLock { current -> Bool in
-            guard current.accepting else { return false }
+            // A microphone buffer copied before stop is already ours. Drain it even
+            // after the tap has been invalidated, then finalize the recognizer.
+            guard current.accepting || channel == .mic else { return false }
             current.levels[channel] = max(level, current.levels[channel] ?? 0)
             return true
         }

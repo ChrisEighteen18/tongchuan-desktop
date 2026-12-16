@@ -1,5 +1,5 @@
 // From the project root: swift Scripts/MakeIcon.swift Resources
-// Draw the same four bars used in the desktop product mark at each native scale.
+// Render LingoWave's two directional waves at each native scale.
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -38,6 +38,25 @@ private func facePath() -> CGPath {
     return path
 }
 
+// The upper wave and its half-turn form one mark. Keep the gap open at 16 px.
+private func waveMark(_ size: Int) -> CGPath {
+    let wave = CGMutablePath()
+    wave.move(to: CGPoint(x: 252, y: 443))
+    wave.addCurve(to: CGPoint(x: 506, y: 391),
+                  control1: CGPoint(x: 349, y: 270), control2: CGPoint(x: 428, y: 307))
+    let tip = CGPoint(x: 728, y: 276)
+    wave.addCurve(to: tip, control1: CGPoint(x: 586, y: 477), control2: CGPoint(x: 664, y: 406))
+    wave.move(to: CGPoint(x: 597, y: 320))
+    wave.addLine(to: tip)
+    wave.addLine(to: CGPoint(x: 771, y: 407))
+
+    let pair = CGMutablePath()
+    pair.addPath(wave)
+    pair.addPath(wave, transform: CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: 1024, ty: 1024))
+    return pair.copy(strokingWithWidth: size < 64 ? 86 : 81,
+                     lineCap: .round, lineJoin: .round, miterLimit: 1)
+}
+
 private func render(_ size: Int) -> CGImage {
     let supersample = size <= 64 ? 8 : (size <= 256 ? 4 : 2)
     let scale = CGFloat(size * supersample) / 1024
@@ -50,8 +69,8 @@ private func render(_ size: Int) -> CGImage {
         g.drawLinearGradient(ramp, start: from, end: to, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
     }
     g.saveGState()
-    g.setShadow(offset: CGSize(width: 0, height: -13 * scale), blur: 24 * scale, color: color(0x091B53, 0.28))
-    g.setFillColor(color(0x254AE0))
+    g.setShadow(offset: CGSize(width: 0, height: -13 * scale), blur: 24 * scale, color: color(0x1A1347, 0.28))
+    g.setFillColor(color(0x5854E9))
     g.addPath(face)
     g.fillPath()
     g.restoreGState()
@@ -59,32 +78,31 @@ private func render(_ size: Int) -> CGImage {
     g.saveGState()
     g.addPath(face)
     g.clip()
-    gradient([color(0x559EFF), color(0x285AF6), color(0x5D59ED)], at: [0, 0.60, 1],
-             from: CGPoint(x: 116, y: 924), to: CGPoint(x: 910, y: 100))
-    gradient([color(0xFFFFFF, 0.23), color(0xFFFFFF, 0.0), color(0x1822A8, 0.0), color(0x1822A8, 0.18)],
-             at: [0, 0.13, 0.86, 1], from: CGPoint(x: 512, y: 924), to: CGPoint(x: 512, y: 100))
+    gradient([color(0x9D86FF), color(0x5854E9), color(0x4332C8)], at: [0, 0.52, 1],
+             from: CGPoint(x: 176, y: 893), to: CGPoint(x: 794, y: 124))
+    gradient([color(0xFFFFFF, 0.24), color(0xFFFFFF, 0.0), color(0x201872, 0.0), color(0x171065, 0.17)],
+             at: [0, 0.18, 0.80, 1], from: CGPoint(x: 512, y: 924), to: CGPoint(x: 512, y: 100))
     g.setLineWidth(8)
-    g.setStrokeColor(color(0xFFFFFF, 0.22))
+    g.setStrokeColor(color(0xFFFFFF, 0.20))
     g.addPath(face)
     g.strokePath()
     g.restoreGState()
 
-    let unit: CGFloat = 824 / 34
-    let width = (size <= 32 ? 3.6 : 3.2) * unit
-    let shape = CGMutablePath()
-    for i in 0..<4 {
-        let height: CGFloat = [10, 18, 18, 10][i] * unit
-        let x = 512 + (CGFloat(i) - 1.5) * 5.8 * unit
-        let y = 512 + [0, 2, -2, 0][i] * unit
-        let rect = CGRect(x: -width/2, y: -height/2, width: width, height: height)
-        let tx = CGAffineTransform(a: 1, b: tan(.pi / 10), c: 0, d: 1, tx: x, ty: y)
-        shape.addRoundedRect(in: rect, cornerWidth: width/2, cornerHeight: width/2, transform: tx)
-    }
+    g.translateBy(x: 0, y: 1024)
+    g.scaleBy(x: 1, y: -1)
+    let mark = waveMark(size)
     g.saveGState()
-    g.setShadow(offset: CGSize(width: 0, height: -6 * scale), blur: 10 * scale, color: color(0x0A2B9B, 0.23))
+    g.setShadow(offset: CGSize(width: 0, height: -8 * scale), blur: 14 * scale, color: color(0x281076, 0.28))
     g.setFillColor(color(0xFFFFFF))
-    g.addPath(shape)
+    g.addPath(mark)
     g.fillPath()
+    g.restoreGState()
+
+    g.saveGState()
+    g.addPath(mark)
+    g.clip()
+    gradient([color(0xFFC196), color(0xFFFFFF), color(0xFFFFFF), color(0xCCC7FF)],
+             at: [0, 0.20, 0.62, 1], from: CGPoint(x: 776, y: 240), to: CGPoint(x: 243, y: 777))
     g.restoreGState()
 
     let output = canvas(size)
@@ -134,7 +152,7 @@ private func makeIcon(in folder: URL) throws {
         sizes.insert(image.width)
     }
     print("ImageIO decoded \(CGImageSourceGetCount(source)) representations at sizes \(sizes.sorted())")
-    guard sizes.contains(1024) else { throw CocoaError(.fileReadCorruptFile) }
+    guard sizes == Set(images.keys) else { throw CocoaError(.fileReadCorruptFile) }
     try files.createDirectory(at: folder, withIntermediateDirectories: true)
     try file.write(to: folder.appendingPathComponent("AppIcon.icns"), options: .atomic)
     try images[1024]!.write(to: folder.appendingPathComponent("AppIcon.png"), options: .atomic)

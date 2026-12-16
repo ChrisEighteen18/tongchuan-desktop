@@ -2,6 +2,18 @@ import SwiftUI
 
 struct Preferences: View {
     @EnvironmentObject var m:LiveModel
+    private func example(_ language:Tongue) -> String {
+        switch language {
+        case .zh: "下一场会议两点开始。"
+        case .en: "The next meeting starts at two."
+        case .de: "Die nächste Besprechung beginnt um zwei Uhr."
+        case .fr: "La prochaine réunion commence à deux heures."
+        case .ja: "次の会議は2時に始まります。"
+        case .es: "La próxima reunión empieza a las dos."
+        case .it: "La prossima riunione inizia alle due."
+        case .ko: "다음 회의는 두 시에 시작합니다."
+        }
+    }
     var body: some View {
         ScrollView {
             VStack(alignment:.leading,spacing:21) {
@@ -25,19 +37,20 @@ struct Preferences: View {
                 }
                 section("悬浮字幕") {
                     VStack(spacing:7) {
-                        if m.mode != .translated {
-                            Text("The next meeting starts at two.").font(.system(size:m.fontSize * 0.78)).foregroundStyle(.white.opacity(0.84))
+                        if m.mode != .translated || !m.isTwoWay {
+                            Text(example(m.from)).font(.system(size:m.mode == .bilingual && m.isTwoWay ? m.fontSize * 0.78 : m.fontSize))
+                                .foregroundStyle(.white.opacity(0.94))
                         }
-                        if m.mode != .original {
-                            Text("下一场会议两点开始。").font(.system(size:m.fontSize,weight:.semibold)).foregroundStyle(.white)
+                        if m.mode != .original && m.isTwoWay {
+                            Text(example(m.to)).font(.system(size:m.fontSize,weight:.semibold)).foregroundStyle(.white)
                         }
                     }.multilineTextAlignment(.center).padding(15)
                         .frame(maxWidth:.infinity,minHeight:104)
-                        .background(Color(red:0.039,green:0.063,blue:0.122).opacity(m.opacity),in:RoundedRectangle(cornerRadius:12))
+                        .background(Color(red:0.09,green:0.09,blue:0.17).opacity(m.opacity),in:RoundedRectangle(cornerRadius:12))
                         .accessibilityLabel(m.t("字幕预览"))
                     Picker(m.t("字幕显示"),selection:$m.mode) {
                         ForEach(CaptionMode.allCases) {mode in Text(m.t(mode.label)).tag(mode)}
-                    }.pickerStyle(.segmented)
+                    }.pickerStyle(.segmented).disabled(!m.isTwoWay)
                     HStack {
                         Slider(value:$m.fontSize,in:16...32,step:2) {Text(m.t("字号")).frame(minWidth:75,alignment:.leading)}
                         Text("\(Int(m.fontSize)) pt").monospacedDigit().frame(width:55)
@@ -59,8 +72,8 @@ struct Preferences: View {
                         Button(m.t("屏幕与系统录音")) {open("ScreenCapture")}
                     }
                 }
-                let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.1.0"
-                Text("InnAIO Live   ·   " + version).font(.caption).foregroundStyle(.secondary)
+                let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "2.0.0"
+                Text("LingoWave   ·   " + version).font(.caption).foregroundStyle(.secondary)
             }.padding(.horizontal,34).padding(.vertical,28)
         }
     }
@@ -93,7 +106,7 @@ struct AccountForm:View {
                 Spacer()
                 CloseButton(title:m.t("关闭")) {m.showAccount = false}
             }
-            Text(m.t("账号仅用于这台 Mac 上的记录加密，和线上账号独立。")).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            Text(m.t("账号仅用于加密保存在这台 Mac 上的记录。")).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             Picker("",selection:$registering) {
                 Text(m.t("登录")).tag(false)
                 Text(m.t("注册")).tag(true)
@@ -110,9 +123,9 @@ struct AccountForm:View {
                     if busy {ProgressView().controlSize(.small)}
                     Text(m.t(registering ? "注册并登录":"登录"))
                 }
-            }.keyboardShortcut(.defaultAction).buttonStyle(AccentButton(big:true)).disabled(identifier.isEmpty || password.isEmpty)
+            }.keyboardShortcut(.defaultAction).buttonStyle(AccentButton(big:true)).disabled(identifier.isEmpty || password.isEmpty || (registering && confirmation.isEmpty))
         }.controlSize(.large).padding(28).frame(width:428)
-            .disabled(busy).interactiveDismissDisabled(busy)
+            .disabled(busy).interactiveDismissDisabled(busy).tint(.brand)
     }
     private func submit() {
         guard !busy else {return}

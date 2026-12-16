@@ -75,7 +75,11 @@ async function boot(t, devices) {
   };
   Object.defineProperty(w, 'crypto', {value:webcrypto});
   Object.assign(w, {TextEncoder,TextDecoder,indexedDB:memoryDB()});
+  const style = doc.createElement('style');
+  style.textContent = source('style.css');
+  doc.head.append(style);
   w.eval(source('store.js'));
+  w.eval(source('locale.js'));
   w.eval(source('app.js'));
   await waitFor(() => !!q('#recent .empty'), 'home failed to initialize');
   const submit = async () => {
@@ -142,7 +146,7 @@ test('实际页面、真存储与模拟音频交互，覆盖中断、悬浮、�
   const guest = new w.LiveStore();
   assert.equal((await guest.list())[0].lines.length,2);
   click('rename');
-  q('#dialogContent input').value='安全测试';
+  q('#dialogContent textarea').value='安全测试';
   await submit();
   assert.equal($('roomTitle').textContent,'安全测试');
   click('export');
@@ -187,13 +191,15 @@ test('磁盘满时保留当前内容，导出 TXT 备份后可重试保存', asy
   assert.equal((await new w.LiveStore().list())[0].lines[0].translation,'数据已保留');
 });
 
-test('真实页面、引擎、加密存储串联，模拟中英文双声道互译、换向与暂停恢复', async t => {
+test('真实页面、引擎、加密存储串联，模拟电脑和麦克风各自中英文自动互译及暂停恢复', async t => {
   const devices = mockDevices();
   const {seen} = devices;
   const {w,$,q,click,submit,clickPip,pip} = await boot(t,devices);
   q('.scene[data-source=both]').click();
-  click('swap'); // Screenshot case: zh-CN on the left and en-US on the right.
-  assert.match($('directionHint').textContent,/电脑声音 简体中文 → 英语，麦克风 英语 → 简体中文/);
+  $('from').value='zh-CN';
+  $('from').dispatchEvent(new w.Event('change'));
+  assert.equal($('to').value,'en-US');
+  assert.match($('directionHint').textContent,/自动识别，双向互译/);
   click('launch');
   await waitFor(() => $('launch').textContent === '开始同传','models not ready');
   assert.equal(seen.events.length,0,'preparing language requested microphone access');
@@ -207,12 +213,14 @@ test('真实页面、引擎、加密存储串联，模拟中英文双声道互�
   }
   click('launch');
   await waitFor(() => !$('room').hidden,'meeting did not start');
-  assert.deepEqual(seen.starts.map(s => s.lang),['zh-CN','en-US']);
+  assert.deepEqual(seen.starts.map(s => s.lang),['zh-CN','en-US','zh-CN','en-US']);
   assert.equal(seen.starts[0].track,seen.devices[0].getAudioTracks()[0]);
-  assert.equal(seen.starts[1].track,seen.devices[1].getAudioTracks()[0]);
+  assert.equal(seen.starts[1].track,seen.devices[0].getAudioTracks()[0]);
+  assert.equal(seen.starts[2].track,seen.devices[1].getAudioTracks()[0]);
+  assert.equal(seen.starts[3].track,seen.devices[1].getAudioTracks()[0]);
   assert.match($('roomMeta').textContent,/简体中文 ↔ 英语/);
   seen.starts[0].result('你好',true);
-  seen.starts[1].result('Good morning',true);
+  seen.starts[3].result('Good morning',true);
   await waitFor(() => $('transcript').textContent.includes('早上好'),'reverse translation missing');
   assert.match($('transcript').textContent,/电脑声音简体中文 → 英语你好Hello/);
   assert.match($('transcript').textContent,/麦克风英语 → 简体中文Good morning早上好/);
@@ -221,20 +229,18 @@ test('真实页面、引擎、加密存储串联，模拟中英文双声道互�
   await sleep(0);
   assert.equal(pip('tr').textContent,'早上好');
   assert.doesNotMatch(pip('tools').textContent,/麦克风|电脑声音/);
-  clickPip('swap');
-  await waitFor(() => !$('swapLive').disabled,'turn swap did not finish');
-  assert.deepEqual(seen.starts.slice(2).map(r => r.lang),['en-US','zh-CN']);
+  assert.equal(pip('swap'),null);
   assert.deepEqual(seen.events,['system','mic']);
-  assert.match($('roomMeta').textContent,/电脑声音 英语 → 简体中文.*麦克风 简体中文 → 英语/);
-  seen.starts[2].result('Meeting',true);
+  seen.starts[1].onspeechstart?.();
+  seen.starts[1].result('Meeting',true);
   await waitFor(() => pip('tr').textContent === '会议','floating did not update');
   click('pause');
   await waitFor(() => $('roomTitle').textContent === '同传已暂停','did not pause');
   assert.ok(seen.devices.every(d=>d.getAudioTracks()[0].readyState === 'ended'));
   click('pause');
   await waitFor(() => $('roomTitle').textContent === '正在同传','did not resume');
-  assert.deepEqual(seen.starts.slice(4).map(r => r.lang),['en-US','zh-CN']);
-  seen.starts[5].result('谢谢',true);
+  assert.deepEqual(seen.starts.slice(4).map(r => r.lang),['zh-CN','en-US','zh-CN','en-US']);
+  seen.starts[6].result('谢谢',true);
   click('end');
   await submit();
   const record = (await new w.LiveStore().list())[0];
@@ -244,8 +250,8 @@ test('真实页面、引擎、加密存储串联，模拟中英文双声道互�
   assert.match(text,/zh-CN ↔ en-US/);
   assert.match(text,/麦克风 · en-US → zh-CN\] Good morning\n早上好/);
   assert.match(text,/麦克风 · zh-CN → en-US\] 谢谢\nThanks/);
-  assert.equal($('from').value,'en-US');
-  assert.equal($('to').value,'zh-CN');
+  assert.equal($('from').value,'zh-CN');
+  assert.equal($('to').value,'en-US');
 });
 
 test('共享内容已选但麦克风授权未完成时可以取消，迟到许可马上释放', async t => {
@@ -274,7 +280,7 @@ test('共享内容已选但麦克风授权未完成时可以取消，迟到许�
   media.getUserMedia = original;
   click('launch');
   await waitFor(() => !$('room').hidden,'retry did not start');
-  assert.equal(seen.starts.length,2);
+  assert.equal(seen.starts.length,4);
 });
 
 test('画中画暂停后返回主窗口重新授权，等待共享和重新准备语言均可取消', async t => {
@@ -329,3 +335,108 @@ test('画中画暂停后返回主窗口重新授权，等待共享和重新准�
   await sleep(0);
   assert.equal($('pause').textContent,'准备语言');
 });
+
+test('实际样式和七种界面语言下，字幕与用户标题始终保留原文', async t => {
+  const {w,doc,$,q,click,submit,launch,line,pip} = await boot(t);
+  const locale = $('ui-language');
+  assert.equal(locale.options.length,7);
+  const setLocale = async code => {
+    locale.value = code;
+    locale.dispatchEvent(new w.Event('change'));
+    await sleep(0);
+    assert.equal(w.LingoLocale.lang,code);
+    assert.equal(doc.documentElement.lang,w.LingoLocale.locale);
+  };
+  assert.equal(w.getComputedStyle(q('.scenes')).display,'grid');
+  assert.equal(w.getComputedStyle($('room')).display,'none');
+  for (const code of ['en','ja','de','fr','es','it','zh']) {
+    await setLocale(code);
+    assert.equal($('launch').textContent,w.LingoLocale.t('准备语言'));
+    assert.equal($('directionHint').textContent,w.LingoLocale.t('自动识别，双向互译'));
+    assert.equal(q('[data-source="mic"] strong').textContent,w.LingoLocale.t('麦克风'));
+    if (code !== 'zh') assert.doesNotMatch($('sourceHint').textContent,/翻译电脑/);
+  }
+  await launch();
+  line('test','电脑声音','设置');
+  await setLocale('en');
+  assert.equal(q('#transcript .original').textContent,'电脑声音');
+  assert.equal(q('#transcript .translation').textContent,'设置');
+  assert.equal(q('#transcript .mark').title,w.LingoLocale.t('标记字幕'));
+  q('#transcript .mark').click();
+  click('openPip');
+  await sleep(0);
+  assert.equal(pip('org').textContent,'电脑声音');
+  assert.equal(pip('tr').textContent,'设置');
+  assert.equal(pip('mode').textContent,w.LingoLocale.t('双语'));
+  click('end');
+  await submit();
+  click('rename');
+  q('#dialogContent textarea').value='同传记录';
+  await submit();
+  await setLocale('de');
+  assert.equal($('roomTitle').textContent,'同传记录');
+  assert.equal(q('#recent .title').textContent,'同传记录');
+  assert.equal(q('#records .record').title,'同传记录');
+  assert.equal(q('#records .record').getAttribute('aria-label'),'同传记录');
+  click('rename');
+  const manual = '首行\n' + '多行内容'.repeat(130) + '\n末行';
+  const editor = q('#dialogContent textarea');
+  assert.equal(editor.hasAttribute('maxlength'),false);
+  editor.value = manual;
+  await submit();
+  const [record] = await new w.LiveStore().list();
+  assert.equal(record.title,manual);
+  assert.equal(record.lines[0].marked,true);
+  assert.equal(record.customTitle,true);
+  assert.equal(w.getComputedStyle($('roomTitle')).whiteSpace,'pre-wrap');
+  assert.equal(w.getComputedStyle(q('#records .title')).whiteSpace,'pre-wrap');
+  assert.equal($('roomTitle').textContent,manual);
+  assert.equal(q('#recent .title').textContent,manual);
+  assert.match(w.LiveStore.export(record),/★/);
+});
+
+for (const source of ['system','mic']) {
+  test(source + ' 单个来源自动修正首次识别并连续互译，悬浮窗和持久化的方向一致', async t => {
+    const devices = mockDevices();
+    const {seen} = devices;
+    const {w,doc,$,q,click,submit,pip} = await boot(t,devices);
+    q('.scene[data-source=' + source + ']').click();
+    click('launch');
+    await waitFor(() => $('launch').textContent === '开始同传','did not prepare');
+    for (const model of seen.models) model.translate = async text =>
+      ({'新产品周五发布。':'The new product launches Friday.', 'Which region?':'哪个地区？'})[text] || '...';
+    click('launch');
+    await waitFor(() => !$('room').hidden,'did not start');
+    click('openPip');
+    await sleep(0);
+    const [en,zh] = seen.starts;
+    assert.deepEqual(seen.events,[source]);
+    assert.equal(en.track,zh.track);
+    en.result('We',false,0,.12);
+    assert.equal(q('.utterance .original').lang,'en-US');
+    q('.utterance .mark').click();
+    zh.result('新产品周五发布。',true,0,.97);
+    en.result('Week',true,0,.14);
+    await waitFor(() => pip('tr').textContent === 'The new product launches Friday.','candidate correction missing');
+    assert.equal(pip('tr').lang,'en-US');
+    assert.equal(q('.utterance .original').lang,'zh-CN');
+    assert.equal(q('.utterance .direction').textContent,'简体中文 → 英语');
+    assert.equal(q('.utterance .mark').getAttribute('aria-pressed'),'true');
+    en.onspeechstart?.();
+    en.result('Which region?',true,1,.98);
+    zh.result('威',true,1,.14);
+    await waitFor(() => pip('tr').textContent === '哪个地区？','reverse direction missing');
+    assert.equal(pip('tr').lang,'zh-CN');
+    assert.equal(doc.querySelectorAll('.utterance').length,2);
+    click('end');
+    await submit();
+    const [record] = await new w.LiveStore().list();
+    assert.equal(record.lines.length,2);
+    assert.equal(record.lines[0].marked,true);
+    assert.equal(record.lines[0].translation,'The new product launches Friday.');
+    assert.equal(record.lines[1].translation,'哪个地区？');
+    assert.equal(record.lines[0].from,'zh-CN');
+    assert.equal(record.lines[1].from,'en-US');
+    assert.deepEqual(seen.events,[source]);
+  });
+}

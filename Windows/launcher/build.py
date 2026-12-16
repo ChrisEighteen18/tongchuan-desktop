@@ -220,8 +220,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         obj = Path(directory) / "launcher.obj"
         subprocess.run(["clang", "-target", "x86_64-pc-windows-msvc", "-ffreestanding", "-Oz",
-                        "-Wall", "-Wextra", "-Werror", "-funwind-tables", "-DINNAIO_FREESTANDING",
+                        "-Wall", "-Wextra", "-Werror", "-funwind-tables", "-DLINGOWAVE_FREESTANDING",
                         "-c", "launcher.c", "-o", obj], cwd=ROOT, check=True)
         exe = link(obj.read_bytes())
-        (ROOT / "InnAIOLive.exe").write_bytes(exe)
-        print(f"InnAIOLive.exe (Windows x64 GUI, {len(exe)} bytes)")
+        (ROOT / "LingoWave.exe").write_bytes(exe)
+        print(f"LingoWave.exe (Windows x64 GUI, {len(exe)} bytes)")

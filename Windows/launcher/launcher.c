@@ -1,11 +1,11 @@
-// InnAIO Live, Windows x64. Only launch an existing local Chrome in app mode.
+// LingoWave, Windows x64. Only launch an existing local Chrome in app mode.
 // No command shell, user-provided arguments, network access or installation.
-#if defined(INNAIO_FREESTANDING) || defined(INNAIO_TEST)
+#if defined(LINGOWAVE_FREESTANDING) || defined(LINGOWAVE_TEST)
 typedef unsigned short WCHAR;
 typedef unsigned int DWORD;
 typedef void *HKEY;
 typedef long long INT_PTR;
-#ifdef INNAIO_TEST
+#ifdef LINGOWAVE_TEST
 #define API
 #else
 #define API __declspec(dllimport)
@@ -136,7 +136,7 @@ static int make_argument(const WCHAR *path) {
 }
 
 static unsigned fail(const WCHAR *reason) {
-    MessageBoxW(0, reason, L"音诺同传", MB_ICONERROR);
+    MessageBoxW(0, reason, L"译澜", MB_ICONERROR);
     return 1;
 }
 
@@ -150,16 +150,16 @@ static unsigned run_app(void) {
     if (!regular_file(page))
         return fail(L"找不到 app\\index.html。请先完整解压安装包，并将 app 文件夹与启动程序放在同一目录。");
     if (!find_chrome())
-        return fail(L"未找到桌面版 Google Chrome。请先安装 Google Chrome，再重新打开音诺同传。");
+        return fail(L"未找到桌面版 Google Chrome。请先安装 Google Chrome，再重新打开译澜。");
     if (length(argument) + length(chrome) + 4 >= limit ||
         (INT_PTR)ShellExecuteW(0, L"open", chrome, argument, 0, SW_SHOWNORMAL) <= 32)
         return fail(L"无法打开 Google Chrome。请确认浏览器能正常启动，或尝试缩短应用所在的目录路径。");
     return 0;
 }
 
-#ifdef INNAIO_FREESTANDING
+#ifdef LINGOWAVE_FREESTANDING
 void startup(void) { ExitProcess(run_app()); }
-#elif !defined(INNAIO_TEST)
+#elif !defined(LINGOWAVE_TEST)
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR args, int show) {
     (void)instance;
     (void)previous;
