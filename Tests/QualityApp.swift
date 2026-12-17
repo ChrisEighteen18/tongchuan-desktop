@@ -14,15 +14,47 @@ import Translation
     private var pending: [Direction] = []
     func append(_ text: String) { lines.append(text) }
 
-    func run(realtime: Bool) async {
-        guard !busy else { return }
+    @discardableResult func run(realtime: Bool) async -> Bool {
+        guard !busy else { return false }
         busy = true
         lines = []
         result = realtime ? "正在实时检查本机中英互译" : "正在加速检查本机中英互译"
         let success = await DeviceProbe.run(realtime:realtime)
         result = success ? "8 项中英合成语音检查通过" : "检查未通过，请查看下方结果"
         busy = false
+        return success
     }
+
+    #if QUALITY_BATCH
+    private var started = false
+    func batch() async {
+        guard !started else { return }
+        started = true
+        let output = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("stream-check.log")
+        var log = ""
+        func save(_ entry: String) throws {
+            log += entry + "\n"
+            try log.write(to:output,atomically:true,encoding:.utf8)
+        }
+        do {
+            try save("Synthetic speech test. No audio capture. " + Date().ISO8601Format())
+            await prepare()
+            while busy { try await Task.sleep(for:.milliseconds(100)) }
+            try save(lines.joined(separator:"\n"))
+            var passed = 0
+            for realtime in [false, true, false, true] {
+                try save(realtime ? "REALTIME" : "ACCELERATED")
+                if await run(realtime:realtime) { passed += 1 }
+                await Task.yield()
+                try save(result + "\n" + lines.joined(separator:"\n"))
+            }
+            try save("Completed: \(passed)/4 rounds passed")
+            NSApplication.shared.terminate(nil)
+        } catch {
+            result = error.localizedDescription
+        }
+    }
+    #endif
 
     func prepare() async {
         guard !busy else { return }
@@ -93,14 +125,19 @@ import Translation
                         .frame(maxWidth:.infinity,alignment:.leading)
                 }
                 HStack {
+                    #if !QUALITY_BATCH
                     Button("准备系统语言包…") { Task { await report.prepare() } }.disabled(report.busy)
                     Button("加速检查") { Task { await report.run(realtime:false) } }.disabled(report.busy)
                     Button("实时检查") { Task { await report.run(realtime:true) } }.disabled(report.busy)
+                    #endif
                     Spacer()
                     Button("关闭") { NSApplication.shared.terminate(nil) }
                 }
             }
             .padding(22).frame(minWidth:680,minHeight:450)
+            #if QUALITY_BATCH
+            .task { await report.batch() }
+            #endif
             .translationTask(report.config) { session in await report.prepareTranslation(session) }
         }.defaultSize(width:780,height:620)
     }

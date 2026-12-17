@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Synchronization
 
 // No device access, actual recording or TCC prompts. Build separately with
 // -D CAPTURE_TESTS or call CaptureTests.run() from the project's test entry point.
@@ -9,7 +10,7 @@ enum CaptureTests {
         init(_ description: String) { self.description = description }
     }
 
-    static func run() throws {
+    static func run() async throws {
         func check(_ ok: Bool, _ message: String) throws {
             if !ok { throw Failure(message) }
         }
@@ -60,6 +61,24 @@ enum CaptureTests {
         try check(system.floatChannelData?[0][0] == 0.5 && system.floatChannelData?[0][959] == -0.5,
                   "System PCM was truncated or reordered")
         try check(abs(CapturePCM.level(system) - 0.899657) < 0.001, "Unexpected system level")
+        let received = Mutex<[Channel: [AVAudioFrameCount]]>([:])
+        let queued = Mutex(sample)
+        let pipe = CapturePipe(push: { channel, buffer in
+            received.withLock { $0[channel, default: []].append(buffer.frameLength) }
+        }, report: { message in preconditionFailure(message) })
+        // Hold both callbacks until after stop. The queued one must survive,
+        // while anything submitted after the cutoff must be rejected.
+        pipe.systemQueue.suspend()
+        pipe.systemQueue.async { queued.withLock { pipe.systemAudio($0) } }
+        pipe.microphone(raw)
+        pipe.beginClose()
+        pipe.microphone(raw)
+        pipe.systemQueue.async { queued.withLock { pipe.systemAudio($0) } }
+        pipe.systemQueue.resume()
+        await pipe.drain()
+        try check(received.withLock { $0 == [.mic: [960], .system: [960]] },
+                  "Stop dropped a queued audio tail or accepted post-stop input")
+        print("PASS CapturePipe: queued system and microphone tails drain once, post-stop audio rejected")
         print("PASS CapturePCM: stereo tap ownership, mono Core Media conversion, level and clipping")
     }
 }
@@ -67,6 +86,6 @@ enum CaptureTests {
 #if CAPTURE_TESTS
 @main
 struct CaptureTestsEntry {
-    static func main() throws { try CaptureTests.run() }
+    static func main() async throws { try await CaptureTests.run() }
 }
 #endif

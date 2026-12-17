@@ -37,6 +37,7 @@ private final class TestRecognizer: Recognizer {
     var channels = Set<Channel>()
     var pair: Direction?
     var currentRange: ClosedRange<Double>?
+    var replacingRange: ClosedRange<Double>?
     var routed: (@MainActor (Channel, String, Bool, Direction) -> Void)?
     var text: (@MainActor (Channel, String, Bool) -> Void)?
     var error: (@MainActor (String) -> Void)?
@@ -138,6 +139,7 @@ enum LifecycleTests {
         try await interruptions(test)
         try await storageFailure(root: root, prefs: prefs)
         try await translation(root: root,prefs: prefs)
+        try await corrections(root: root, prefs: prefs)
         try await timeouts(root: root, prefs: prefs)
         try await conversation(root: root,prefs:prefs)
         try await titles(root: root, prefs: prefs)
@@ -187,6 +189,57 @@ enum LifecycleTests {
         print("PASS translation queue: partial, final, failure, unsupported, stop with work in flight")
     }
 
+
+    private static func corrections(root: URL, prefs: UserDefaults) async throws {
+        let input = TestInput()
+        let speech = TestRecognizer()
+        let storage = RecordStore(directory: root.appendingPathComponent("corrections"))
+        var requests = [String]()
+        let service = LanguageService(status: { _,_ in .installed }, installed: { _,_ in
+            { text in
+                requests.append(text)
+                if text == "Please cancel." { try await Task.sleep(for: .milliseconds(100)) }
+                if text == "Retry" && requests.filter({ $0 == text }).count == 1 { return "" }
+                return "translated " + text
+            }
+        })
+        let m = LiveModel(prefs: prefs, guest: storage, input: input, languages: service,
+                          refineTitle: { _,_ in nil }, makeRecognizer: { speech })
+        m.keep = true
+        m.from = .en
+        m.to = .zh
+        m.source = .both
+        m.start()
+        try await wait(m, .live)
+        // Simulate a burst. The wall clock clamps displayed times even
+        // though the two ASR channels have identical 5.8...8.8 s ranges.
+        speech.currentRange = 5.8...8.8
+        speech.text?(.system, "Please cancel.", true)
+        let original = m.current!.lines[0].id
+        m.toggleMark(original)
+        for _ in 0..<100 where requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        try check(requests == ["Please cancel."], "Correction test requires an in-flight request")
+        speech.text?(.mic, "Speaker", true)
+        speech.currentRange = 5.82...8.78
+        speech.replacingRange = 5.8...8.8
+        speech.text?(.system, "Please do not cancel.", true)
+        speech.replacingRange = 2...3
+        speech.text?(.system, "Unknown", true)
+        speech.replacingRange = nil
+        speech.currentRange = nil
+        speech.text?(.system, "Retry", true)
+        speech.text?(.system, "Tail", true)
+        m.end()
+        try await wait(m, .idle)
+        let lines = try storage.read().items[0].lines
+        try check(lines.map(\.original) == ["Please do not cancel.", "Speaker", "Retry", "Tail"] &&
+                  lines[0].id == original && lines[0].marked == true &&
+                  lines.allSatisfy { $0.translation == "translated " + $0.original },
+                  "A corrected final was lost, duplicated or given a stale translation")
+        try check(requests.suffix(3) == ["Retry", "Tail", "Retry"] && m.issue == nil,
+                  "A retry blocked the end of the conversation or left a false warning")
+        print("PASS correction during translation: clipped timing, channel identity, bookmarks and tail before retry")
+    }
 
     private static func timeouts(root: URL, prefs: UserDefaults) async throws {
         let input = TestInput()

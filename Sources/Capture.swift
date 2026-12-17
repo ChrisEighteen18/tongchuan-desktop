@@ -113,13 +113,15 @@ enum CapturePCM {
 
 // ScreenCaptureKit and the microphone tap run on different queues. Keep the
 // callbacks independent, including when the speech recognizer applies backpressure.
-private final class CapturePipe: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+final class CapturePipe: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private struct State {
         var accepting = true
+        var closing = false
         var levels: [Channel: Double] = [:]
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let microphoneQueue = DispatchQueue(label: "lingowave.live.mic", qos: .userInitiated)
+    private let microphoneCopies = DispatchGroup()
     private let micSlots = DispatchSemaphore(value: 16)
     let systemQueue = DispatchQueue(label: "lingowave.live.system", qos: .userInitiated)
     private let push: @Sendable (Channel, AVAudioPCMBuffer) -> Void
@@ -142,9 +144,17 @@ private final class CapturePipe: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
     func invalidate() { state.withLock { $0.accepting = false } }
 
-    func fail(_ error: CaptureFailure) {
+    // Stop admitting microphone taps immediately. ScreenCaptureKit already
+    // queued the last system buffers on a serial queue. Put the cutoff on
+    // that queue so those buffers, and only those buffers, can finish.
+    func beginClose() {
+        state.withLock { $0.closing = true }
+        systemQueue.async { [self] in invalidate() }
+    }
+
+    fileprivate func fail(_ error: CaptureFailure) {
         let first = state.withLock { current -> Bool in
-            guard current.accepting else { return false }
+            guard current.accepting, !current.closing else { return false }
             current.accepting = false
             return true
         }
@@ -154,7 +164,12 @@ private final class CapturePipe: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func microphone(_ input: AVAudioPCMBuffer) {
-        guard input.frameLength > 0, state.withLock({ $0.accepting }) else { return }
+        guard input.frameLength > 0, state.withLock({ current in
+            guard current.accepting, !current.closing else { return false }
+            microphoneCopies.enter()
+            return true
+        }) else { return }
+        defer { microphoneCopies.leave() }
         guard micSlots.wait(timeout: .now()) == .success else { fail(.overloaded); return }
         guard let buffer = CapturePCM.owned(input) else {
             micSlots.signal()
@@ -180,7 +195,12 @@ private final class CapturePipe: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, sampleBuffer.isValid, sampleBuffer.dataReadiness == .ready,
+        guard type == .audio else { return }
+        systemAudio(sampleBuffer)
+    }
+
+    func systemAudio(_ sampleBuffer: CMSampleBuffer) {
+        guard sampleBuffer.isValid, sampleBuffer.dataReadiness == .ready,
               sampleBuffer.numSamples > 0, state.withLock({ $0.accepting }) else { return }
         guard let buffer = CapturePCM.owned(sampleBuffer) else { fail(.audioFormat); return }
         deliver(buffer, channel: .system)
@@ -191,10 +211,13 @@ private final class CapturePipe: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func drain() async {
-        for queue in [microphoneQueue, systemQueue] {
-            await withCheckedContinuation { continuation in
-                queue.async { continuation.resume() }
-            }
+        // A tap that just passed admission may still be copying its buffer.
+        // Notify on the serial delivery queue after all such copies enqueue.
+        await withCheckedContinuation { continuation in
+            microphoneCopies.notify(queue: microphoneQueue) { continuation.resume() }
+        }
+        await withCheckedContinuation { continuation in
+            systemQueue.async { continuation.resume() }
         }
     }
 }
@@ -267,7 +290,6 @@ private final class CaptureRun {
     }
 
     func close() async {
-        pipe.invalidate()
         meter?.cancel()
         meter = nil
         if let observer = deviceObserver { NotificationCenter.default.removeObserver(observer) }
@@ -372,7 +394,7 @@ final class AudioCapture {
     private func beginClose() {
         guard let current = run else { return }
         run = nil
-        current.pipe.invalidate()
+        current.pipe.beginClose()
         closing = Task { await current.close() }
     }
 }

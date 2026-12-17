@@ -89,6 +89,9 @@ final class LiveModel: ObservableObject {
     private let input: AudioInput
     private let makeRecognizer: () -> Recognizer
     private var speech: Recognizer?
+    // Index the recognizer's original ranges. Display timestamps may have
+    // been clamped to the recording clock by the time a correction arrives.
+    private var recentCaptions = [Channel: [ClosedRange<Double>: UUID]]()
     private var action: Task<Void,Never>?
     private var timer: Task<Void,Never>?
     private var token = UUID()
@@ -100,7 +103,11 @@ final class LiveModel: ObservableObject {
     private var titleWorkers = [UUID: Task<Void, Never>]()
     private var directionsToPrepare: [Direction] = []
     private var translators: [Direction:LanguageService.Translate] = [:]
-    private var pending: [Direction:[Caption]] = [:]
+    private struct TranslationJob {
+        let line: Caption
+        var retry = false
+    }
+    private var pending: [Direction:[TranslationJob]] = [:]
     private var translationWorkers: [Direction:Task<Void,Never>] = [:]
     private var translationGeneration = UUID()
     private var savingError = false
@@ -355,6 +362,7 @@ final class LiveModel: ObservableObject {
         let pair = Direction(from: from, to: to)
         let channels = source.channels
         let base = savedSeconds
+        recentCaptions.removeAll()
         speech = pipeline
         action = Task {
             do {
@@ -400,45 +408,62 @@ final class LiveModel: ObservableObject {
         let range = speech?.currentRange
         let start = range.map { min(clock, base + max(0, $0.lowerBound)) } ?? clock
         let end = range.map { min(clock, base + max(0, $0.upperBound)) }
-        let replacing = speech?.replacingRange.map { (base + max(0, $0.lowerBound))...(base + max(0, $0.upperBound)) }
+        let replacing = speech?.replacingRange
+        let replacingID = replacing.flatMap { recentCaptions[channel]?[$0] }
+        guard replacing == nil || replacingID != nil else { return }
         guard let line = current?.ingest(text, channel: channel, final: final, at: start,
-                                         direction: direction, revising: true, until: end, replacing: replacing) else { return }
-        pending[direction.inverse]?.removeAll { $0.id == line.id }
+                                         direction: direction, revising: true, until: end, replacingID: replacingID) else { return }
+        if final, let range {
+            if let replacing { recentCaptions[channel]?.removeValue(forKey: replacing) }
+            recentCaptions[channel, default: [:]][range] = line.id
+            recentCaptions[channel] = recentCaptions[channel]?.filter { $0.key.upperBound > range.upperBound - 180 }
+        }
+        pending[direction.inverse]?.removeAll { $0.line.id == line.id }
         if !line.ready { enqueue(line) }
     }
     // One queue per direction. A slow translation of the other speaker never blocks this one.
     private func enqueue(_ line: Caption) {
         guard let direction = line.direction,let translator = translators[direction] else {return}
-        if let i = pending[direction]?.firstIndex(where:{$0.id == line.id}) { pending[direction]?[i] = line }
-        else { pending[direction,default:[]].append(line) }
+        let job = TranslationJob(line: line)
+        if let i = pending[direction]?.firstIndex(where:{$0.line.id == line.id}) { pending[direction]?[i] = job }
+        else { pending[direction,default:[]].append(job) }
         guard translationWorkers[direction] == nil else {return}
         let generation = translationGeneration
         translationWorkers[direction] = Task {
             defer { if generation == translationGeneration {translationWorkers[direction] = nil} }
-            while let head = pending[direction]?.first, generation == translationGeneration {
-                if !head.isFinal {
+            while pending[direction]?.isEmpty == false, generation == translationGeneration {
+                if pending[direction]?.contains(where: { $0.line.isFinal }) != true {
                     do {try await Task.sleep(for:.milliseconds(260))} catch { return }
                 }
-                guard generation == translationGeneration, let request = pending[direction]?.first else {return}
-                pending[direction]?.removeFirst()
-                for attempt in 0..<(request.isFinal ? 2 : 1) {
-                    guard generation == translationGeneration, !Task.isCancelled,
-                          let live = current?.lines.last(where: { $0.id == request.id }),
-                          live.direction == direction, !live.ready,
-                          live.original == request.original else { break }
-                    let timeout = request.isFinal ? languages.requestTimeout : min(languages.requestTimeout, .seconds(2))
-                    let response = await ServiceDeadline.value(upTo: timeout) {
-                        try await translator(request.original).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard generation == translationGeneration, pending[direction]?.isEmpty == false else { return }
+                // Prefer finalized text over speculative previews, including
+                // finals that arrived while a partial was being debounced.
+                let index = pending[direction]?.firstIndex(where: { $0.line.isFinal }) ?? 0
+                guard let job = pending[direction]?.remove(at: index) else { return }
+                let request = job.line
+                guard stillNeedsTranslation(request) else { continue }
+                let timeout = request.isFinal ? languages.requestTimeout : min(languages.requestTimeout, .seconds(2))
+                let response = await ServiceDeadline.value(upTo: timeout) {
+                    try await translator(request.original).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                guard generation == translationGeneration, !Task.isCancelled else { return }
+                if let response, !response.isEmpty {
+                    current?.merge(response, for:request)
+                } else if request.isFinal, stillNeedsTranslation(request) {
+                    if job.retry { issue = t("部分内容未能翻译，已保留原文。") }
+                    else {
+                        // Let other captions through before spending another
+                        // service timeout on a single stalled sentence.
+                        pending[direction, default: []].append(TranslationJob(line: request, retry: true))
                     }
-                    guard generation == translationGeneration, !Task.isCancelled else { return }
-                    if let response, !response.isEmpty {
-                        current?.merge(response, for:request)
-                        break
-                    }
-                    if attempt == 1 { issue = t("部分内容未能翻译，已保留原文。") }
                 }
             }
         }
+    }
+
+    private func stillNeedsTranslation(_ request: Caption) -> Bool {
+        guard let live = current?.lines.last(where: { $0.id == request.id }) else { return false }
+        return live.direction == request.direction && !live.ready && live.original == request.original
     }
 
     func togglePause() {
@@ -465,12 +490,19 @@ final class LiveModel: ObservableObject {
             levels = [:]
             await speech?.finish()
             speech = nil
+            recentCaptions.removeAll()
             token = UUID()
             let unfinished = current?.lines.filter { !$0.isFinal && !$0.ready } ?? []
             current?.finalize()
             for var line in unfinished { line.finalize(); enqueue(line) }
             if let activity { ProcessInfo.processInfo.endActivity(activity); self.activity = nil }
-            for _ in 0..<50 where !translationWorkers.isEmpty { try? await Task.sleep(for:.milliseconds(100)) }
+            // One request can already be in flight when stop is pressed.
+            // Allow its retry, but never wait indefinitely for a dead service.
+            let budget = min(.seconds(11), max(.seconds(5), languages.requestTimeout * 2 + .milliseconds(250)))
+            let deadline = ContinuousClock.now + budget
+            while !translationWorkers.isEmpty && ContinuousClock.now < deadline && !Task.isCancelled {
+                try? await Task.sleep(for:.milliseconds(50))
+            }
             if !translationWorkers.isEmpty { issue = t("部分内容未能翻译，已保留原文。") }
             translationGeneration = UUID()
             for task in translationWorkers.values {task.cancel()}

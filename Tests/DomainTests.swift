@@ -109,8 +109,13 @@ enum DomainTests {
         try check(nextFinal.id == next.id && item.lines.count == 3 && item.lines[1].translation == "Late sentence",
                   "Final after a delayed insert lost its row")
         item.lines[1].marked = true
+        try check(item.ingest("wrong channel", channel: .mic, final: true, at: 3.1, direction: pair,
+                              revising: true, until: 4.4, replacingID: late.id) == nil &&
+                  item.ingest("unknown", channel: .system, final: true, at: 3.1, direction: pair,
+                              revising: true, until: 4.4, replacingID: UUID()) == nil,
+                  "A stale or cross-channel correction rewrote a caption")
         let changed = item.ingest("Revised phrase", channel: .system, final: true, at: 3.1, direction: pair,
-                                  revising: true, until: 4.4, replacing: 3.0...4.5)!
+                                  revising: true, until: 4.4, replacingID: late.id)!
         try check(changed.id == late.id && changed.marked == true && changed.translation.isEmpty &&
                   item.lines.count == 3 && item.latest?.id == next.id &&
                   !item.merge("Old route", for: late) && item.merge("修正后的短语", for: changed),

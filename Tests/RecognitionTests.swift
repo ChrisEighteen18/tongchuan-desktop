@@ -7,6 +7,28 @@ import Speech
 @main @MainActor
 enum RecognitionTests {
     static func main() async throws {
+        var clock = InputClock()
+        for i in 0..<40 {
+            precondition(clock.add(duration:0.2, at:Double(i)*0.2))
+        }
+        for i in 0..<8 { _ = clock.add(duration:0.2, at:8 + Double(i)*0.03) }
+        precondition(!clock.add(duration:0.2, at:8.3))
+        precondition(clock.add(duration:0.2, at:10))
+        var burst = InputClock()
+        for _ in 0..<5 { _ = burst.add(duration:0.2, at:0) }
+        precondition(!burst.add(duration:0.2, at:0.2))
+        // No idle gap after a callback burst. Pause detection must recover
+        // during continuous speech and remain available for a full hour.
+        for i in 2...18_000 {
+            let ready = burst.add(duration:0.2, at:Double(i)*0.2)
+            if i >= 20 { precondition(ready) }
+        }
+        for i in 1...1_000 {
+            let ready = burst.add(duration:0.2, at:3_600 + Double(i)*0.03)
+            if i >= 3 { precondition(!ready) }
+        }
+        var large = InputClock()
+        precondition(!large.add(duration:1, at:0))
         let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
         for format in [target, AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!] {
             var detector = SpeechPauseDetector()
@@ -241,6 +263,32 @@ enum RecognitionTests {
             token.transcriptionConfidence = confidence
             return token
         }
+        // The two models disagree about the first boundary by 180 ms.
+        // The Chinese model can initially cover both of the next two turns
+        // before splitting them, or arrive after both English finals.
+        for order in ["aggregate", "late", "normal"] {
+            var values = [SpeechChoice]()
+            let crossing = SpeechArbiter(pair: forward) { if $0.final { values.append($0) } }
+            let first = "Welcome to today's meeting."
+            let third = "Please do not cancel the meeting."
+            crossing.accept(sample(forward, 0, 1.98, first, 0.966))
+            crossing.flush()
+            crossing.accept(sample(forward, 5.70, 8.70, third, 0.960))
+            if order == "late" { crossing.flush() }
+            if order == "aggregate" {
+                crossing.accept(sample(reverse, 1.80, 8.82, "欢迎参加今天的会议 Please", 0.80, false))
+            }
+            crossing.accept(sample(reverse, 0, 1.8, "Welcome to todays meeting", 0.905))
+            let chinese = word("欢",180,196,0.953) + word("迎参加今天的会议。",196,498,0.953)
+            crossing.accept(SpeechChoice(model: reverse, transcript: chinese, range: .zero, final: true))
+            crossing.accept(sample(reverse, 5.88, 8.82, "Please do not cancel the meeting。", 0.868))
+            crossing.flush()
+            let chronological = values.sorted { $0.start < $1.start }
+            precondition(chronological.map(\.text) == [first, "欢迎参加今天的会议。", third] &&
+                         chronological.map(\.direction) == [forward, reverse, forward],
+                         "Missing intervening sentence (\(order)): \(chronological.map(\.text))")
+        }
+        print("PASS overlapping bilingual boundaries: aggregate revision, delayed final and normal order")
         let block = word("Document ready.", 0, 195, 0.91)
             + word("稿件", 301, 361, 0.94) + word("写好了。", 362, 489, 0.95)
             + word(" No, reschedule.", 510, 829, 0.86)
@@ -289,6 +337,21 @@ enum RecognitionTests {
         let bilingual = SpeechChoice.fragments(model: reverse, transcript: joined, range: .zero, final: true)
         precondition(bilingual.map(\.text) == ["Start tomorrow","明天开始。"])
         precondition(bilingual[1].after(1.98)?.text == "明天开始。")
+        var deduplicated = [SpeechChoice]()
+        let skewed = SpeechArbiter(pair: forward) { if $0.final { deduplicated.append($0) } }
+        let original = "Please prepare 12 copies of the report."
+        skewed.accept(sample(forward, 12.30, 15.42, original, 0.985))
+        skewed.flush()
+        let overlap = word("Please prepare2l cope of the",1266,1524,0.82) + word(" report。",1524,1578,0.81)
+        skewed.accept(SpeechChoice(model: reverse, transcript: overlap, range: .zero, final: true))
+        skewed.flush()
+        precondition(deduplicated.map(\.text) == [original], "A late model duplicated the last word")
+        let followUp = overlap + word(" Report again.",1580,1780,0.94)
+        skewed.accept(SpeechChoice(model: forward, transcript: followUp, range: .zero, final: true))
+        skewed.flush()
+        precondition(deduplicated.map(\.text) == [original,"Report again."],
+                     "A legitimate repetition after the boundary disappeared")
+        print("PASS duplicate final token with 360 ms of clock skew and independent repeated speech")
         var updates = [SpeechChoice]()
         let reviser = SpeechArbiter(pair: forward) { if $0.final { updates.append($0) } }
         reviser.accept(sample(forward, 0, 3.05, "Weak phonetic rendering", 0.46))
@@ -301,6 +364,30 @@ enum RecognitionTests {
         reviser.accept(sample(reverse, 0.4, 2.8, "下周五前安排好", 0.98))
         precondition(updates.count == 3 && updates.last?.replacing == 0...3.05 &&
                      updates.last?.direction == reverse && updates.last?.text == "下周五前安排好")
+        var corrected = [SpeechChoice]()
+        let alternate = SpeechArbiter(pair: forward) { if $0.final { corrected.append($0) } }
+        let negation = "Please do not cancel the meeting."
+        alternate.accept(sample(reverse, 5.8, 8.8, "Please cancel the meeting.", 0.826))
+        alternate.flush()
+        alternate.accept(sample(forward, 5.8, 8.8, "........", nil))
+        alternate.accept(sample(forward, 7.8, 8.8, "Meeting", 1))
+        alternate.accept(sample(forward, 5.82, 8.78, negation, 0.95))
+        precondition(corrected.count == 2 && corrected.last?.text == negation &&
+                     corrected.last?.replacing == 5.8...8.8)
+        alternate.accept(sample(reverse, 5.82, 8.78, "请取消会议", 1))
+        precondition(corrected.count == 2, "A late conflicting model overwrote a strong native final")
+        var revisions = [SpeechChoice]()
+        let projected = SpeechArbiter(pair: one) { if $0.final { revisions.append($0) } }
+        let hypothesis = word("Please cancel the meeting.",0,300,0.94) + word(" Next",365,405,0.94)
+        let parts = SpeechChoice.fragments(model: one, transcript: hypothesis, range: .zero, final: false)
+        precondition(parts.count == 2 && parts[0].final && !parts[0].recognizerFinal)
+        parts.forEach { projected.accept($0) }
+        projected.accept(sample(one, 0, 3, negation, 0.94))
+        projected.accept(sample(one, 0, 3, "Late duplicate", 1))
+        projected.flush()
+        precondition(revisions.map(\.text) == ["Please cancel the meeting.",negation,"Next"] &&
+                     revisions[1].replacing == 0...3)
+        print("PASS burst recovery, delayed native negation and same-model final correction")
         print("PASS overlapping speech: first glyph retained, reliable alternate corrects only weak results")
         print("PASS late words fill missing intervals without duplicating committed turns")
         print("PASS variable-length bilingual blocks: timed words, punctuation, missing turns, partial revisions")

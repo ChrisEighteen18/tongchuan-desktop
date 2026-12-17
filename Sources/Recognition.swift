@@ -104,6 +104,9 @@ struct SpeechChoice: Sendable {
     let start: Double
     let end: Double
     var final: Bool
+    // A split provisional phrase may be shown as complete before the
+    // recognizer sends its authoritative wording for this time range.
+    let recognizerFinal: Bool
     let confidence: Double?
     let detected: Tongue?
     private var timedText: AttributedString?
@@ -115,6 +118,7 @@ struct SpeechChoice: Sendable {
         self.start = start
         self.end = end
         self.final = final
+        self.recognizerFinal = final
         self.confidence = confidence
         detected = Self.language(of: text, pair: model)
     }
@@ -171,7 +175,9 @@ struct SpeechChoice: Sendable {
                     right: String(transcript[point...].characters.prefix(60)))
                 if gap >= 0.5 || scriptBoundary || (ended && (changesScript || gap >= 0.20)) {
                     let part = AttributedString(transcript[first..<point])
-                    result.append(SpeechChoice(model: model, transcript: part, range: range, final: true))
+                    var split = SpeechChoice(model: model, transcript: part, range: range, final: final)
+                    split.final = true
+                    result.append(split)
                     first = point
                 }
             }
@@ -197,9 +203,17 @@ struct SpeechChoice: Sendable {
         return ideographs.count >= 3 && words.count >= 2 && words.joined().count >= 5
     }
 
-    func after(_ boundary: Double) -> SpeechChoice? {
+    // Native models sometimes place the first syllable of a long sentence
+    // just inside the preceding turn. Allow a small fraction of that turn,
+    // never an entire short word or a substantial duplicate.
+    var edgeTolerance: Double {
+        guard detected == model.from, (confidence ?? 0) >= 0.8 else { return 0.12 }
+        return max(0.12, min(0.30, (end - start) * 0.10))
+    }
+
+    func after(_ boundary: Double, excludingSuffixOf previous: String = "") -> SpeechChoice? {
         guard end > boundary else { return nil }
-        if start >= boundary || start >= boundary - 0.12 && (start + end) / 2 > boundary { return self }
+        if start >= boundary || start >= boundary - edgeTolerance && (start + end) / 2 > boundary { return self }
         guard let timedText else {
             // An untimed late result substantially overlapping a finalized interval
             // is normally a revision, not an extra utterance.
@@ -211,8 +225,19 @@ struct SpeechChoice: Sendable {
                     (interval.end.seconds > boundary + 0.20 && interval.start.seconds + interval.end.seconds > 2 * boundary),
                   interval.end.seconds > boundary,
                   timedText[run.range].characters.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
+            // A peer can place the very same final word a few hundred ms
+            // later. Ignore only matching *overlapping* tokens, preserving
+            // both a new word across the seam and deliberate repetition.
+            if interval.start.seconds < boundary, !previous.isEmpty {
+                let words = String(timedText[run.range].characters).lowercased()
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                let prior = previous.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                if !words.isEmpty, prior.suffix(words.count).elementsEqual(words) { continue }
+            }
             let suffix = AttributedString(timedText[run.range.lowerBound...])
-            return SpeechChoice(model: model, transcript: suffix, range: interval, final: final)
+            var remainder = SpeechChoice(model: model, transcript: suffix, range: interval, final: recognizerFinal)
+            remainder.final = final
+            return remainder
         }
         return nil
     }
@@ -303,6 +328,7 @@ final class SpeechArbiter {
     private var preview: SpeechChoice?
     private var deadline: Task<Void, Never>?
     private var committedEnd = -Double.infinity
+    private var lastCommittedText = ""
     // A model may skip a whole turn, and its peer may report that turn only
     // after later sentences have already been shown. Track actual occupied
     // intervals instead of treating the entire prefix as transcribed.
@@ -310,10 +336,32 @@ final class SpeechArbiter {
         let range: ClosedRange<Double>
         let model: Direction
         let confidence: Double?
+        let crossLanguage: Bool
+        let provisionalText: String?
         init(_ sample: SpeechChoice) {
             range = sample.start...sample.end
             model = sample.model
             confidence = sample.confidence
+            crossLanguage = sample.direction != sample.model
+            provisionalText = sample.recognizerFinal ? nil : sample.text
+        }
+
+        func canReplace(with input: SpeechChoice) -> Bool {
+            let common = min(input.end, range.upperBound) - max(input.start, range.lowerBound)
+            let length = max(input.end - input.start, range.upperBound - range.lowerBound)
+            guard common > 0, common >= length * 0.60 else { return false }
+            if model == input.model {
+                // A recognizer can revise a provisional split, including a
+                // missing negation, but never rewrite a genuine final twice.
+                return common >= length * 0.80 && provisionalText != nil && provisionalText != input.text
+            }
+            guard let strength = input.confidence, strength >= 0.8 else { return false }
+            if crossLanguage, input.detected == input.model.from,
+               strength >= max(0.85, confidence ?? 0), common >= length * 0.80 {
+                return true
+            }
+            guard let score = confidence else { return false }
+            return score < 0.68 && strength - score >= 0.22
         }
     }
     private var committed = [Commit]()
@@ -328,18 +376,14 @@ final class SpeechArbiter {
     func accept(_ input: SpeechChoice) {
         guard input.model == pair || input.model == pair.inverse,
               input.start.isFinite, input.end.isFinite, input.end >= input.start else { return }
-        if input.final, let strength = input.confidence, strength >= 0.8, input.start < committedEnd,
-           let index = committed.lastIndex(where: { prior in
-               guard prior.model != input.model, let score = prior.confidence, score < 0.68,
-                     strength - score >= 0.22 else { return false }
-               let common = min(input.end, prior.range.upperBound) - max(input.start, prior.range.lowerBound)
-               let length = max(input.end - input.start, prior.range.upperBound - prior.range.lowerBound)
-               return common > 0 && common >= length * 0.60
-           }) {
-            // Correct an earlier low-confidence phonetic transcription in place.
-            // A timing overlap alone is not enough to rewrite a committed caption.
+        if input.recognizerFinal, input.start < committedEnd,
+           input.text.contains(where: { $0.isLetter || $0.isNumber }),
+           let index = committed.lastIndex(where: { $0.canReplace(with: input) }) {
             var correction = input
             correction.replacing = committed[index].range
+            if committed[index].range.upperBound == committedEnd || input.end >= committedEnd {
+                lastCommittedText = input.text
+            }
             committed[index] = Commit(input)
             committedEnd = max(committedEnd, input.end)
             emit(correction)
@@ -350,7 +394,8 @@ final class SpeechArbiter {
                   input.text.contains(where: { $0.isLetter || $0.isNumber }),
                   !committed.contains(where: {
                       let overlap = min(input.end, $0.range.upperBound) - max(input.start, $0.range.lowerBound)
-                      return overlap > min(0.12, 0.25 * (input.end - input.start))
+                      let shorter = min(input.end - input.start, $0.range.upperBound - $0.range.lowerBound)
+                      return overlap > min(input.edgeTolerance, 0.25 * shorter)
                   }) else { return }
             committed.append(Commit(input))
             emit(input)
@@ -361,37 +406,54 @@ final class SpeechArbiter {
             guard input.final, let open, var last = turns[open].samples[input.model] else { return }
             last.final = true
             turns[open].add(last)
-        } else if let sample = input.after(committedEnd) {
+        } else if let sample = input.after(committedEnd, excludingSuffixOf: lastCommittedText) {
             // Progressive aggregate results repeat earlier fragments until the
             // analyzer finalizes the whole block. Replace those provisional words
             // without consuming a later turn from the same language.
-            if let repeated = turns.firstIndex(where: { turn in
+            let repeated = turns.firstIndex(where: { turn in
                 guard let previous = turn.samples[sample.model], previous.final else { return false }
                 return abs(previous.start - sample.start) < 0.15 && sample.end > previous.start
-            }) {
-                turns[repeated].add(sample)
-            } else if let open, sample.start <= turns[open].end + 0.05, sample.end > turns[open].start {
-                // A revision can change both the wording and the timing.
-                turns[open].add(sample)
+            })
+            let revision = repeated ?? open.flatMap { i in
+                sample.start <= turns[i].end + 0.05 && sample.end > turns[i].start ? i : nil
+            }
+            if let revision {
+                // A provisional aggregate may cover two speakers. Once the
+                // recognizer splits it, compare the new interval to the peer
+                // alone. Two now-disjoint sentences must not compete.
+                turns[revision].samples.removeValue(forKey: sample.model)
+                if turns[revision].samples.isEmpty || turns[revision].overlap(sample) > 0.35 {
+                    turns[revision].add(sample)
+                } else {
+                    if !turns[revision].samples.values.contains(where: \.final) {
+                        turns[revision].firstFinal = nil
+                    }
+                    turns.sort { $0.start < $1.start }
+                    place(sample)
+                }
             } else {
                 if let open, var previous = turns[open].samples[sample.model] {
                     previous.final = true
                     turns[open].add(previous)
                 }
-                let match = turns.indices.max { turns[$0].overlap(sample) < turns[$1].overlap(sample) }
-                if let match, turns[match].overlap(sample) > 0.35 {
-                    turns[match].add(sample)
-                } else {
-                    var turn = Turn()
-                    turn.add(sample)
-                    turns.insert(turn, at: turns.firstIndex { $0.start > sample.start } ?? turns.count)
-                }
+                place(sample)
             }
         } else { return }
         drain(force: false)
     }
 
     func flush() { drain(force: true) }
+
+    private func place(_ sample: SpeechChoice) {
+        let match = turns.indices.max { turns[$0].overlap(sample) < turns[$1].overlap(sample) }
+        if let match, turns[match].overlap(sample) > 0.35 {
+            turns[match].add(sample)
+        } else {
+            var turn = Turn()
+            turn.add(sample)
+            turns.insert(turn, at: turns.firstIndex { $0.start > sample.start } ?? turns.count)
+        }
+    }
 
     private func drain(force: Bool) {
         deadline?.cancel()
@@ -401,7 +463,8 @@ final class SpeechArbiter {
                 turn.samples.values.allSatisfy(\.final)
             var due = turn.firstFinal.map { $0 + grace }
             if turn.samples.count == 1, let first = turn.firstFinal,
-               (winner.confidence ?? 1) < 0.72 || turn.start - max(0, committedEnd) > 2.0 {
+               winner.direction != winner.model || (winner.confidence ?? 1) < 0.72 ||
+               turn.start - max(0, committedEnd) > 2.0 {
                 // A low-confidence phonetic rendering often arrives before a
                 // bilingual analyzer finishes its longer, higher-confidence turn.
                 due = first + max(grace, .seconds(2))
@@ -431,6 +494,7 @@ final class SpeechArbiter {
             }
             winner.final = true
             committedEnd = max(committedEnd, winner.end)
+            lastCommittedText = winner.text
             committed.append(Commit(winner))
             committed.removeAll { $0.range.upperBound <= committedEnd - 180 }
             turns.removeFirst()
@@ -438,7 +502,9 @@ final class SpeechArbiter {
             // Some models segment one sentence into several fragments. Drop only
             // already spoken tokens, preserving any fresh suffix with word timings.
             for i in turns.indices where turns[i].start < committedEnd {
-                turns[i].samples = turns[i].samples.compactMapValues { $0.after(committedEnd) }
+                turns[i].samples = turns[i].samples.compactMapValues {
+                    $0.after(committedEnd, excludingSuffixOf: lastCommittedText)
+                }
             }
             turns.removeAll { $0.samples.isEmpty }
             emit(winner)
@@ -606,6 +672,22 @@ enum ServiceDeadline {
     }
 }
 
+/// Suppress forced sentence boundaries during accelerated input. This measures
+/// arrival rate only. The separate AsyncStream capacity check catches a stalled
+/// consumer even when the device itself keeps perfect time.
+struct InputClock {
+    private var lastArrival: Double?
+    private var excess = 0.0
+    mutating func add(duration: Double, at now: Double) -> Bool {
+        let elapsed = max(0, now - (lastArrival ?? now))
+        lastArrival = now
+        // Forget transient bursts as normal delivery resumes. A one-second
+        // cap bounds recovery even after a long batch of prerecorded audio.
+        excess = min(1, max(0, excess - elapsed * 1.2) + duration)
+        return excess <= 0.5
+    }
+}
+
 /// Detect a sustained quiet gap after speech. This is a hint to both system
 /// analyzers to finalize the same interval. It never discards audio or assigns
 /// a language. Work in short windows independent of the input callback size.
@@ -680,7 +762,8 @@ private final class SpeechLane: @unchecked Sendable {
     private let analyzer: SpeechAnalyzer
     private let format: AVAudioFormat
     private let pcm: SpeechPCMConverter
-    private let input = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(128))
+    private static let capacity = 128
+    private let input = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(SpeechLane.capacity))
     private let onError: FailureHandler
     private var consumer: Task<Void, Never>?
     private let lock = NSLock()
@@ -689,6 +772,7 @@ private final class SpeechLane: @unchecked Sendable {
     private var submitted = false
     private var pauseDetector = SpeechPauseDetector()
     private var boundary: Task<Void, Never>?
+    private var inputClock = InputClock()
 
     init(module: any SpeechModule, format: AVAudioFormat, onError: @escaping FailureHandler) {
         self.format = format
@@ -754,15 +838,17 @@ private final class SpeechLane: @unchecked Sendable {
 
     private func send(_ buffer: AVAudioPCMBuffer) throws {
         switch input.continuation.yield(AnalyzerInput(buffer: buffer)) {
-        case .enqueued:
+        case .enqueued(let remaining):
             submitted = true
-            if !closed, let cutoff = pauseDetector.consume(buffer) {
-                let previous = boundary
-                boundary = Task { [analyzer] in
-                    await previous?.value
+            let caughtUp = inputClock.add(duration: Double(buffer.frameLength) / buffer.format.sampleRate,
+                                          at: ProcessInfo.processInfo.systemUptime)
+            if !closed, let cutoff = pauseDetector.consume(buffer), caughtUp,
+               remaining >= Self.capacity - 1, boundary == nil {
+                // Hints are optional. Never build a chain of stale requests
+                // behind a slow analyzer. close() still flushes all input.
+                boundary = Task { [weak self, analyzer] in
+                    defer { self?.lock.withLock { self?.boundary = nil } }
                     guard !Task.isCancelled else { return }
-                    // A hint may be stale by the time it runs. The analyzer still
-                    // streams results and close() independently flushes the tail.
                     try? await analyzer.finalize(through: cutoff)
                 }
             }

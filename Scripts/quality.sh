@@ -9,10 +9,16 @@ compile_probe() {
         -warnings-as-errors -module-cache-path "${SWIFT_MODULECACHE_PATH:-.build/cache}" -DDEVICE_PROBE \
         Sources/Domain.swift Sources/TranslationProvider.swift Sources/Recognition.swift Tests/DeviceProbe.swift "$@"
 }
-if [[ "${1:-}" == "--app" ]]; then
-    out=".build/acceptance/LingoWaveQA.app"
+if [[ "${1:-}" == "--app" || "${1:-}" == "--batch-app" ]]; then
+    app=LingoWaveQA
+    flags=(-DQUALITY_APP)
+    if [[ "$1" == "--batch-app" ]]; then
+        app=StreamTest
+        flags+=(-DQUALITY_BATCH)
+    fi
+    out=".build/acceptance/$app.app"
     mkdir -p "$out/Contents/MacOS"
-    compile_probe -DQUALITY_APP Tests/QualityApp.swift -o "$out/Contents/MacOS/LingoWaveQA"
+    compile_probe "${flags[@]}" Tests/QualityApp.swift -o "$out/Contents/MacOS/LingoWaveQA"
     cat > "$out/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -24,6 +30,10 @@ if [[ "${1:-}" == "--app" ]]; then
 <key>CFBundleVersion</key><string>200</string>
 </dict></plist>
 PLIST
+    if [[ "$1" == "--batch-app" ]]; then
+        plutil -replace CFBundleIdentifier -string app.lingowave.streamtest "$out/Contents/Info.plist"
+        plutil -replace CFBundleName -string StreamTest "$out/Contents/Info.plist"
+    fi
     codesign --force --sign - --options runtime --timestamp=none "$out"
     codesign --verify --strict "$out"
     echo "验收应用已生成，请打开 $out 并核对结果。仅构建不代表通过。"

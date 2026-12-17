@@ -111,13 +111,12 @@ struct SessionRecord: Codable, Identifiable, Equatable {
     @discardableResult
     mutating func ingest(_ raw: String, channel: Channel, final: Bool, at time: Double,
                          direction: Direction? = nil, revising: Bool = false, until end: Double? = nil,
-                         replacing: ClosedRange<Double>? = nil) -> Caption? {
+                         replacingID: UUID? = nil) -> Caption? {
         let text = raw.trimmingCharacters(in:.whitespacesAndNewlines)
         let route = direction ?? Direction(from: from, to: to)
-        if let replacing {
+        if let replacingID {
             guard final, !text.isEmpty, let end, let index = lines.lastIndex(where: {
-                $0.channel == channel && $0.isFinal && abs($0.start - replacing.lowerBound) < 0.05 &&
-                    abs($0.end - replacing.upperBound) < 0.15
+                $0.id == replacingID && $0.channel == channel && $0.isFinal
             }) else { return nil }
             lines[index] = Caption(id: lines[index].id, channel: channel, start: max(0, time),
                                    end: max(0, time, end), original: text, isFinal: true,
