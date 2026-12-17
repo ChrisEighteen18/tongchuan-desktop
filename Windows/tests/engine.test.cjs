@@ -1052,3 +1052,52 @@ test('SODA character spaces are removed without merging English words or numbers
   assert.equal(seen.lines.at(-1).original,'请参加 Open AI 组的第 3 次会议。');
   await engine.dispose();
 });
+
+test('SODA cumulative transcripts across a silence keep both speakers without the other model’s repeated suffix', async () => {
+  const {engine,seen,env} = fixture();
+  let tick, time = 0;
+  env.performance = {now:()=>time};
+  env.setInterval = fn => { tick = fn; };
+  await engine.prepare(pair);
+  await engine.start('both');
+  const [computerEn,computerZh,micEn,micZh] = seen.starts;
+  // One result index throughout, including a trailing English word that the
+  // Chinese engine first spells letter by letter. Finals lag by several seconds.
+  function voice(at) { time = at; tick(); }
+  voice(1500);
+  micEn.result('Please do not',false,0,1);
+  computerZh.result('请 不 要',false,0,1);
+  voice(2200);
+  computerZh.result('请 不 要 更 改 预 算',false,0,1);
+  micEn.result('Please do not change the budget',false,0,1);
+  voice(3100);
+  micZh.result('B u d g e t',false,0,1);
+  micZh.result('Budget',false,0,1);
+  voice(5400);
+  computerEn.result('Please do',false,0,1);
+  micZh.result('Budget 请 不',false,0,1);
+  micZh.result('Budget， 请 不 要 更 改',false,0,1);
+  voice(6100);
+  micEn.result('Please do not change the budget.',true,0,1);
+  computerEn.result('Please do not change the budget',false,0,1);
+  computerZh.result('请 不 要 更 改 预 算 b u d g',false,0,1);
+  voice(6800);
+  computerZh.result('请 不 要 更 改 预 算 budget',false,0,1);
+  micZh.result('Budget 请 不 要 更 改 预 算',false,0,1);
+  time = 11000;
+  computerEn.result('Please do not change the budget.',true,0,1);
+  computerZh.result('请 不 要 更 改 预 算 budget。',true,0,1);
+  micZh.result('Budget 请 不 要 更 改 预 算。',true,0,1);
+  await engine.stop();
+  const rows = new Map();
+  for (const row of seen.lines) {
+    if (row.withdrawn) rows.delete(row.id);
+    else rows.set(row.id,row);
+  }
+  assert.equal(rows.size,4);
+  const byInput = kind => [...rows.values()].filter(row => row.channel === kind).map(r=>r.original);
+  assert.deepEqual(byInput('mic'),['Please do not change the budget.','请不要更改预算。']);
+  assert.deepEqual(byInput('system'),['请不要更改预算','Please do not change the budget.']);
+  assert.ok([...rows.values()].every(r=>r.final && r.translation === '译'+r.original));
+  await engine.dispose();
+});

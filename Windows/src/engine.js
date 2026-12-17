@@ -224,6 +224,26 @@
     return text.trim().replace(/(\p{Script=Han})\s+(?=\p{Script=Han}|[，。！？；：、])/gu,'$1');
   }
 
+  // A continuous recognizer can keep its result index across a long pause.
+  // Match its old prefix ignoring token spacing, case and punctuation but
+  // slice the original string so the new speaker's words stay intact.
+  function afterPrefix(text, prefix) {
+    if (!prefix) return text;
+    let offset = 0;
+    for (const char of text) {
+      const unit = normalized(char);
+      if (!prefix.startsWith(unit)) return text;
+      offset += char.length;
+      prefix = prefix.slice(unit.length);
+      if (!prefix) {
+        const rest = text.slice(offset);
+        if (/\p{Script=Latin}/u.test(char) && /^\p{Script=Latin}/u.test(rest)) return text;
+        return rest.replace(/^[\s，。、；：！？,.;:?!]+/u,'');
+      }
+    }
+    return text;
+  }
+
   function displayOptions() {
     const options = {
       video: true, audio: { suppressLocalAudioPlayback: false },
@@ -505,7 +525,9 @@
           const result = event.results[i];
           if (!result) continue;
           let partial = partials.get(i);
-          const text = transcript(result[0]?.transcript || '') || (result.isFinal && partial?.text);
+          const raw = transcript(result[0]?.transcript || '');
+          let prefix = partial?.prefix || '';
+          let text = afterPrefix(raw, prefix) || (result.isFinal && partial?.text);
           if (!text) {
             if (partial) {
               partials.delete(i);
@@ -519,20 +541,26 @@
           const {audioStartTime:start, audioEndTime:end} = result;
           const span = !lane.input.restarted && Number.isFinite(start) && Number.isFinite(end) && end > start
             ? {start, end} : null;
-          // The other model may have kept a provisional guess for a previous
-          // speaker at this same result index. A new, unrelated hypothesis
-          // after a pause belongs to the next turn. A delayed confirmation or
-          // an extension of the same text still belongs to the original row.
+          // A delayed confirmation may arrive during the next speaker's
+          // turn. Keep it on the same row. If the engine appends new words,
+          // move only the suffix to the new turn and let its two models vote.
           if (partial && !partial.phrase.closed && partial.phrase.turn !== lane.input.turn) {
             const old = normalized(partial.text), next = normalized(text);
-            if (!next.startsWith(old) && !old.startsWith(next)) {
-              if (partial.phrase.candidates.size > 1) this._withdraw(run, partial);
+            const suffix = afterPrefix(text, old);
+            const appended = suffix && suffix !== text;
+            if (appended || (!next.startsWith(old) && !old.startsWith(next))) {
+              if (appended) {
+                prefix += old;
+                text = suffix;
+              } else prefix = '';
+              if (partial.phrase.candidates.size > 1 && bestMatch(partial.phrase).candidate !== partial) this._withdraw(run, partial);
               else this._update(run, partial, partial.text, true, partial.confidence);
               partials.delete(i);
               partial = null;
             }
           }
           const candidate = partial && !partial.phrase.closed ? partial : this._candidate(lane, text, onset, span, result.isFinal);
+          candidate.prefix = prefix;
           if (span) candidate.span = span;
           if (result.isFinal) {
             partials.delete(i);
