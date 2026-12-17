@@ -1007,3 +1007,48 @@ test('unsupported quality values skip to browser default, permission refusal nev
   assert.equal(seen.events.length,0);
   await engine.dispose();
 });
+
+test('continuous Chrome dictation separates turns after silence even when the first draft index is reused', async () => {
+  const {engine,seen,env} = fixture();
+  let tick, time = 0;
+  env.performance = {now:()=>time};
+  env.setInterval = fn=>{tick=fn;};
+  await engine.prepare(pair);
+  await engine.start('both');
+  const [systemEn,systemZh,micEn,micZh] = seen.starts;
+  tick();
+  systemEn.result('ching',false,0,1);
+  systemZh.result('请 不 要 取 消 会 议。',true,0,1);
+  micEn.result('Please do not cancel the meeting',false,0,1);
+  micZh.result('打',false,0,1);
+  time = 2200;
+  tick();
+  systemEn.result('Please do not cancel the meeting',false,0,1);
+  micEn.result('Please do not cancel the meeting',true,0,1);
+  micZh.result('请 不 要 取 消 会 议。',true,0,1);
+  await engine.stop();
+  const rows = new Map();
+  for (const row of seen.lines) {
+    if (row.withdrawn) rows.delete(row.id);
+    else rows.set(row.id,row);
+  }
+  assert.equal(rows.size,4);
+  for (const kind of ['mic','system']) {
+    const actual = [...rows.values()].filter(r=>r.channel === kind);
+    const expected = ['Please do not cancel the meeting','请不要取消会议。'];
+    if (kind === 'system') expected.reverse();
+    assert.deepEqual(actual.map(r=>r.original),expected);
+    assert.ok(actual.every(r=>r.final && r.translation === '译'+r.original));
+  }
+  await engine.dispose();
+});
+
+test('SODA character spaces are removed without merging English words or numbers', async () => {
+  const {engine,seen} = fixture();
+  await engine.prepare(pair);
+  await engine.start('system');
+  seen.starts[1].result('请 参 加 Open AI 组 的 第 3 次 会 议 。',true,0,1);
+  await engine.stop();
+  assert.equal(seen.lines.at(-1).original,'请参加 Open AI 组的第 3 次会议。');
+  await engine.dispose();
+});

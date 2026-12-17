@@ -184,15 +184,14 @@
   }
 
   // The Chromium SODA backend reports 1.0 for both languages. For a tie,
-  // favor complete speech over fragments, repeated syllables or accidental
-  // spacing within CJK words. This is only a tie-breaker, not acoustic ID.
+  // favor complete speech over fragments or repeated syllables. This is
+  // only a tie-breaker, not acoustic identification.
   function completeness({text, revised, lane}) {
     const words = [...lane.route.segmenter.segment(text)].filter(t => t.isWordLike);
     const repeats = words.some((w, i) => i && w.segment.toLowerCase() === words[i-1].segment.toLowerCase());
-    const broken = /\p{Script=Han}\s+\p{Script=Han}/u.test(text);
     const end = /\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*$/u.test(text);
     return Math.min(words.length, 5) + (end ? 2 : 0) + (revised ? 0.5 : 0)
-      - (repeats ? 2 : 0) - (broken ? 2 : 0);
+      - (repeats ? 2 : 0);
   }
 
   function bestMatch(phrase) {
@@ -217,6 +216,12 @@
 
   function normalized(text) {
     return text.normalize('NFKC').toLowerCase().replace(/[\p{P}\s]/gu,'');
+  }
+
+  // SODA can tokenize a Chinese utterance with spaces between every Han
+  // character. Preserve boundaries around names, Latin words and numbers.
+  function transcript(text) {
+    return text.trim().replace(/(\p{Script=Han})\s+(?=\p{Script=Han}|[，。！？；：、])/gu,'$1');
   }
 
   function displayOptions() {
@@ -345,11 +350,20 @@
         if (run.closing) throw cancelled();
         if (run.context.state !== 'running') throw new Error('声音处理已暂停，请重新点击开始。');
         run.meterTimer = setInterval(() => {
-          for (const { kind, analyser, samples } of run.meters) {
+          for (const meter of run.meters) {
+            const {kind, analyser, samples} = meter;
             analyser.getFloatTimeDomainData(samples);
             let power = 0;
             for (const v of samples) power += v * v;
-            this.emit.level(kind, Math.min(1, Math.sqrt(power / samples.length) * 4));
+            const rms = Math.sqrt(power / samples.length);
+            // Continuous recognition may provide one speechstart for the
+            // entire session. Keep an independent silence boundary per input.
+            if (rms > 0.006) {
+              const now = performance.now();
+              if (now - meter.lastVoice > 950) meter.turn++;
+              meter.lastVoice = now;
+            }
+            this.emit.level(kind, Math.min(1, rms * 4));
           }
         }, 100);
         if (!testOnly) {
@@ -434,6 +448,7 @@
       const starting = [];
       for (const input of run.meters) {
         input.routes = routes;
+        input.turn = 0;
         input.pending = new Set();
         input.recent = [];
         for (const route of routes) {
@@ -489,8 +504,8 @@
         for (let i = Math.max(event.resultIndex, committed); i < event.results.length; i++) {
           const result = event.results[i];
           if (!result) continue;
-          const partial = partials.get(i);
-          const text = result[0]?.transcript.trim() || (result.isFinal && partial?.text);
+          let partial = partials.get(i);
+          const text = transcript(result[0]?.transcript || '') || (result.isFinal && partial?.text);
           if (!text) {
             if (partial) {
               partials.delete(i);
@@ -504,6 +519,19 @@
           const {audioStartTime:start, audioEndTime:end} = result;
           const span = !lane.input.restarted && Number.isFinite(start) && Number.isFinite(end) && end > start
             ? {start, end} : null;
+          // The other model may have kept a provisional guess for a previous
+          // speaker at this same result index. A new, unrelated hypothesis
+          // after a pause belongs to the next turn. A delayed confirmation or
+          // an extension of the same text still belongs to the original row.
+          if (partial && !partial.phrase.closed && partial.phrase.turn !== lane.input.turn) {
+            const old = normalized(partial.text), next = normalized(text);
+            if (!next.startsWith(old) && !old.startsWith(next)) {
+              if (partial.phrase.candidates.size > 1) this._withdraw(run, partial);
+              else this._update(run, partial, partial.text, true, partial.confidence);
+              partials.delete(i);
+              partial = null;
+            }
+          }
           const candidate = partial && !partial.phrase.closed ? partial : this._candidate(lane, text, onset, span, result.isFinal);
           if (span) candidate.span = span;
           if (result.isFinal) {
@@ -567,7 +595,9 @@
       let phrase;
       for (const pending of input.pending) {
         if (pending.candidates.has(lane) || onset > pending.finalAt) continue;
-        if (!overlaps(pending.candidates.values().next().value.span)) continue;
+        const peer = pending.candidates.values().next().value;
+        if (pending.turn !== input.turn && !(span && peer.span)) continue;
+        if (!overlaps(peer.span)) continue;
         phrase = pending;
         break;
       }
@@ -579,6 +609,7 @@
           return {phrase:{closed:true}};
         }
         phrase = {
+          turn:input.turn,
           candidates:new Map(),
           row:{id:crypto.randomUUID(), channel:input.kind, original:'', translation:'', final:false}
         };

@@ -72,10 +72,17 @@ else (() => {
     destinations = new Map();
     sessions = [];
     _listen(run,lane) {
-      super._listen(run,lane);
-      if (!lane.rec) return;
+      const connected = super._listen(run,lane);
+      if (!lane.rec) return connected;
       const session = {kind:lane.input.kind,lang:lane.rec.lang,local:lane.rec.processLocally,finals:[]};
       this.sessions.push(session);
+      // Relative media times in ms. Record only events produced by the two
+      // generated fixtures, never user input. Keep CI annotations bounded.
+      const now = () => Math.round(run.context.currentTime * 1000);
+      session.events = [];
+      for (const type of ['speechstart','speechend','end']) {
+        lane.rec.addEventListener(type,() => session.events.push([now(),type]));
+      }
       lane.rec.addEventListener('start',() => { session.started = true; });
       lane.rec.addEventListener('error',event => { session.error = event.error; });
       lane.rec.addEventListener('result',event => {
@@ -83,8 +90,13 @@ else (() => {
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const item = event.results[i];
           if (item.isFinal) session.finals.push(item[0].transcript);
+          if (session.events.length < 30 || item.isFinal) {
+            session.events.push([now(),i,item.isFinal ? 'final' : 'interim',item[0].transcript,
+              item.audioStartTime,item.audioEndTime,item[0].confidence]);
+          }
         }
       });
+      return connected;
     }
 
     async _input(run,kind) {
@@ -133,6 +145,7 @@ else (() => {
       // duplicate caption or a direction fixed by source must all fail.
       const begin = context.currentTime + 1.5;
       const gap = Math.max(...Object.values(buffers).map(b => b.duration)) + 2.2;
+      result.playbackMs = [begin,begin + gap].map(time => Math.round(time * 1000));
       for (const [kind,dest] of app.destinations) order[kind].forEach((lang,i) => {
         const player = context.createBufferSource();
         player.buffer = buffers[lang];
