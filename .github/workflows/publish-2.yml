@@ -1,0 +1,56 @@
+name: Publish verified LingoWave 2.0.0
+
+# Pushing code alone cannot publish. Only the explicit v2.0.0 tag can release
+# the exact archives checked on that commit, without rebuilding the packages.
+on:
+  push:
+    tags: ['v2.0.0']
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'ChrisEighteen18/tongchuan-desktop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Require all four checks on the tagged commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$GH_REPO/commits/v2.0.0" --jq .sha)
+          test "$sha" = "$GITHUB_SHA"
+          run=$(gh api "repos/$GH_REPO/actions/workflows/windows-check.yml/runs?branch=release%2F2.0.0&event=push&head_sha=$sha" \
+            --jq '.workflow_runs[0] | select(.conclusion == "success") | .id')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$run/jobs" | jq -e '
+            [.jobs[] | select(.conclusion=="success") | .name] as $passed |
+            (["windows","models","packages","windows-archive"] - $passed) == []'
+          gh run download "$run" --name desktop-2.0.0 --dir dist
+          cd dist
+          test "$(find . -type f | wc -l)" -eq 6
+          for name in LingoWave-2.0.0-{macOS-arm64.dmg,macOS-arm64.zip,Windows-x64.zip}; do
+            test -s "$name"
+            sha256sum "$name" | diff - "$name.sha256"
+          done
+          echo "VERIFIED_RUN=$run" >> "$GITHUB_ENV"
+      - name: Publish the tested archives and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          译澜是免费的本机双语同传工具。电脑声音、麦克风和同时收音都可以自动识别两种语言。支持双语字幕、悬浮字幕、星标与记录导出。账号和记录保存在本机。
+
+          - **Mac** 需要 Apple 芯片和 macOS 26 或更高版本。下载 macOS-arm64.dmg，打开后拖入应用程序。也可使用同版本 ZIP。
+          - **Windows** 需要 Windows 10/11 x64 和支持本机语音及翻译的桌面 Chrome。完整解压 Windows-x64.zip，双击 LingoWave.exe。
+          - 首次准备语言包需联网。实际支持的语种和并发识别能力取决于设备与系统。现场噪声、口音、重叠发言可能造成误译，请核对重要信息。
+          - Mac 使用本地临时签名，未做 Apple 公证。Windows 未做发行商签名。若系统拦截，请勿关闭安全保护。
+          NOTES
+          printf '\n[本次构建与验收记录](https://github.com/%s/actions/runs/%s)\n' "$GH_REPO" "$VERIFIED_RUN" >> notes.md
+          gh release create v2.0.0 --verify-tag --title '译澜 LingoWave 2.0.0' --notes-file notes.md dist/LingoWave-2.0.0-*

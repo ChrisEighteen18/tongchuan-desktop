@@ -1,4 +1,4 @@
-name: Windows desktop checks
+name: Desktop 2.0 checks
 
 on:
   push:
@@ -100,3 +100,67 @@ jobs:
           name: windows-local-model-check
           path: ${{ runner.temp }}/lingowave-model-check.json
           retention-days: 14
+
+  packages:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Build and verify both desktop packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build/cache .build/screens
+          export SWIFT_MODULECACHE_PATH="$PWD/.build/cache"
+          export PREVIEW_DIR="$PWD/.build/screens"
+          check() {
+            if ! "$@" >.build/check.log 2>&1; then
+              cat .build/check.log
+              grep -Ei 'error:|failed|fatal|assertion|not found' .build/check.log | head -n 4 | while read -r reason; do
+                echo "::error::$reason"
+              done
+              return 1
+            fi
+            tail -n 6 .build/check.log
+          }
+          xcodebuild -version
+          check ./Scripts/test.sh
+          check ./Scripts/build.sh
+          check ./Scripts/dmg.sh
+          check python3 Windows/scripts/package.py
+          check ./Scripts/verify.sh
+          mkdir -p .build/dist
+          cp 发布包/LingoWave-2.0.0-* .build/dist/
+          cd .build/dist
+          shasum -a 256 -c *.sha256
+          test "$(ls -1 | wc -l)" -eq 6
+          echo "::notice title=Packages::$(cat *.sha256 | tr '\n' ' ')"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: desktop-2.0.0
+          if-no-files-found: error
+          path: .build/dist/*
+          retention-days: 7
+
+  windows-archive:
+    needs: packages
+    runs-on: windows-2025
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: desktop-2.0.0
+          path: ${{ runner.temp }}/dist
+      - name: Start the packaged Windows executable from an extracted archive
+        shell: pwsh
+        run: |
+          try { ./Windows/scripts/smoke.ps1 -Archive "$env:RUNNER_TEMP/dist/LingoWave-2.0.0-Windows-x64.zip" }
+          catch { Write-Output "::error::$($_.Exception.Message)"; exit 1 }
