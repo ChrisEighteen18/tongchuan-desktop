@@ -80,7 +80,7 @@ else (() => {
       // generated fixtures, never user input. Keep CI annotations bounded.
       const now = () => Math.round(run.context.currentTime * 1000);
       session.events = [];
-      for (const type of ['speechstart','speechend','end']) {
+      for (const type of ['start','audiostart','speechstart','speechend','end']) {
         lane.rec.addEventListener(type,() => session.events.push([now(),type]));
       }
       lane.rec.addEventListener('start',() => { session.started = true; });
@@ -97,6 +97,38 @@ else (() => {
         }
       });
       return connected;
+    }
+
+    async _openLanes(run,model) {
+      const {context} = run;
+      const buffers = {};
+      for (const file of $('voices').files) {
+        const lang = file.name === 'hardware-en.wav' ? 'en-US' : 'zh-CN';
+        buffers[lang] = await context.decodeAudioData(await file.arrayBuffer());
+      }
+      // A live device supplies PCM even before the first spoken word.
+      // Feed leading silence and both turns on the media clock, independently
+      // of recognition startup. Never block the producer on its consumer.
+      const begin = context.currentTime + 1.5;
+      const gap = Math.max(...Object.values(buffers).map(b => b.duration)) + 2.2;
+      this.playbackMs = [begin,begin + gap].map(time => Math.round(time * 1000));
+      this.finish = begin + gap * 2 + 2;
+      for (const [kind,dest] of this.destinations) {
+        const silent = context.createBufferSource();
+        silent.buffer = context.createBuffer(1,context.sampleRate,context.sampleRate);
+        silent.loop = true;
+        silent.connect(dest);
+        silent.start();
+        silent.stop(this.finish + 0.5);
+        // Opposite orders prevent the engine from guessing a fixed direction.
+        order[kind].forEach((lang,i) => {
+          const player = context.createBufferSource();
+          player.buffer = buffers[lang];
+          player.connect(dest);
+          player.start(begin + gap * i);
+        });
+      }
+      return super._openLanes(run,model);
     }
 
     async _input(run,kind) {
@@ -136,23 +168,9 @@ else (() => {
       if (lanes.length !== (source === 'both' ? 4 : 2) || lanes.some(lane => lane.rec?.processLocally !== true)) {
         throw Error('Missing local speech lane');
       }
-      const buffers = {};
-      for (const file of $('voices').files) {
-        const lang = file.name === 'hardware-en.wav' ? 'en-US' : 'zh-CN';
-        buffers[lang] = await context.decodeAudioData(await file.arrayBuffer());
-      }
-      // Reverse the language order on the second input. A crossed wire, a
-      // duplicate caption or a direction fixed by source must all fail.
-      const begin = context.currentTime + 1.5;
-      const gap = Math.max(...Object.values(buffers).map(b => b.duration)) + 2.2;
-      result.playbackMs = [begin,begin + gap].map(time => Math.round(time * 1000));
-      for (const [kind,dest] of app.destinations) order[kind].forEach((lang,i) => {
-        const player = context.createBufferSource();
-        player.buffer = buffers[lang];
-        player.connect(dest);
-        player.start(begin + gap * i);
-      });
-      await new Promise(resolve => setTimeout(resolve,(begin + 2 * gap + 2 - context.currentTime) * 1000));
+      result.readyMs = Math.round(context.currentTime * 1000);
+      result.playbackMs = app.playbackMs;
+      await new Promise(resolve => setTimeout(resolve,Math.max(0,(app.finish - context.currentTime) * 1000)));
       await app.stop();
       result.rows = [...rows.values()];
       if (!result.rows.length) {
