@@ -9,6 +9,7 @@
   const dualInputError = '当前设备无法同时识别两个声音来源，请尝试只用电脑声音或麦克风。';
   const untranslated = '部分字幕未能翻译，已保留原文。';
   const candidateWait = 420;
+  const recognitionFailed = '无法从所选音轨启动本机识别，请更新 Chrome 并重新准备语言。';
   const language = tag => {
     const locale = new Intl.Locale(tag);
     return locale.language === 'zh' && locale.maximize().script === 'Hant' ? 'zh-Hant' : locale.language;
@@ -69,10 +70,16 @@
     if (!('quality' in localRecognition(Speech, langs[0]))) return undefined;
     // Prefer an installed meeting model. Otherwise request the full continuous
     // dictation model, avoiding an implicit download of a large extra model.
-    const states = await Promise.all(langs.map(lang => watch(Speech.available({
-      langs:[lang], processLocally:true, quality:'conversation'
-    }),signal)));
-    return states.every(state => state === 'available') ? 'conversation' : 'dictation';
+    try {
+      const states = await Promise.all(langs.map(lang => watch(Speech.available({
+        langs:[lang], processLocally:true, quality:'conversation'
+      }),signal)));
+      return states.every(state => state === 'available') ? 'conversation' : 'dictation';
+    } catch (error) {
+      // Some releases expose quality but don't recognize conversation yet.
+      if (!signal.aborted && ['NotSupportedError','TypeError'].includes(error.name)) return 'dictation';
+      throw error;
+    }
   }
 
   async function checkSpeech(Speech, from, quality, signal) {
@@ -170,6 +177,18 @@
     } catch { /* Script, ASR confidence and stability are still available. */ }
   }
 
+  // The Chromium SODA backend reports 1.0 for both languages. For a tie,
+  // favor complete speech over fragments, repeated syllables or accidental
+  // spacing within CJK words. This is only a tie-breaker, not acoustic ID.
+  function completeness({text, revised, lane}) {
+    const words = [...lane.route.segmenter.segment(text)].filter(t => t.isWordLike);
+    const repeats = words.some((w, i) => i && w.segment.toLowerCase() === words[i-1].segment.toLowerCase());
+    const broken = /\p{Script=Han}\s+\p{Script=Han}/u.test(text);
+    const end = /\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*$/u.test(text);
+    return Math.min(words.length, 5) + (end ? 2 : 0) + (revised ? 0.5 : 0)
+      - (repeats ? 2 : 0) - (broken ? 2 : 0);
+  }
+
   function bestMatch(phrase) {
     let best;
     for (const candidate of phrase.candidates.values()) {
@@ -180,8 +199,12 @@
       // heard the speaker correctly. Use agreement only to resolve close calls.
       const agreement = !evidence ? 0 : route === lane.route ? 0.06 : -0.08;
       const stability = !phrase.closed && phrase.row.from === route.from ? 0.05 : 0;
-      const score = confidence + agreement + stability + (final ? 0.04 : 0) + (candidate.revised ? 0.02 : 0);
-      if (!best || score > best.score) best = {score, route, text};
+      const score = confidence + agreement + stability + (final ? 0.04 : 0);
+      if (best && best.score === score) {
+        const difference = completeness(candidate) - completeness(best.candidate);
+        if (difference < 0 || (!difference && lane.route !== lane.input.routes[0])) continue;
+      }
+      if (!best || score >= best.score) best = {score, route, text, candidate};
     }
     return best;
   }
@@ -325,7 +348,15 @@
             this.emit.level(kind, Math.min(1, Math.sqrt(power / samples.length) * 4));
           }
         }, 100);
-        if (!testOnly) this._openLanes(run, run.model);
+        if (!testOnly) {
+          this.emit.status('正在连接…');
+          run.early = new Map();
+          await watch(this._openLanes(run, run.model), run.capture.signal);
+          if (run.closing) throw cancelled();
+          // The UI creates its session after start() resolves. A fast recognizer
+          // can deliver text while its peers are still connecting.
+          if (run.early.size) setTimeout(() => this._flushEarly(run), 0);
+        }
         run.ready = true;
         this.emit.status(testOnly ? '正在检测声音…' : '正在本机识别…');
       } catch (error) {
@@ -334,6 +365,22 @@
         if (error.name === 'AbortError' || error.name === 'Error') throw error;
         throw new Error('无法启动本机音频处理，请检查权限和设备后重试。');
       }
+    }
+
+    _flushEarly(run) {
+      if (this.run !== run || !run.ready || run.output.signal.aborted || !run.early?.size) return;
+      for (const row of run.early.values()) this.emit.line(row);
+      run.early.clear();
+    }
+
+    _line(run, row) {
+      if (!run.ready) {
+        if (row.withdrawn) run.early.delete(row.id);
+        else run.early.set(row.id, {...row});
+        return;
+      }
+      this._flushEarly(run);
+      this.emit.line({...row});
     }
 
     async _input(run, kind) {
@@ -377,17 +424,22 @@
       const routes = [model, flip(model)].map(({from, to, translator}) => {
         const queue = { translator, jobs:new Map() };
         run.queues.push(queue);
-        return { from, to, lang:language(from), queue };
+        const segmenter = new Intl.Segmenter(from, {granularity:'word'});
+        return { from, to, lang:language(from), segmenter, queue };
       });
+      const starting = [];
       for (const input of run.meters) {
         input.routes = routes;
+        input.pending = new Set();
+        input.recent = [];
         for (const route of routes) {
           const lane = {input, track:input.audio, route, retries:0};
           run.lanes.push(lane);
-          this._listen(run, lane);
+          starting.push(this._listen(run, lane));
           if (run.closing) throw cancelled();
         }
       }
+      return Promise.all(starting);
     }
 
     _listen(run, lane) {
@@ -400,6 +452,18 @@
       const active = () => this.run === run && lane.rec === rec && !run.output.signal.aborted;
       lane.rec = rec;
       lane.ended = new Promise(resolve => { lane.resolveEnd = resolve; });
+      let started;
+      const listening = new Promise(resolve => { started = resolve; });
+      const connected = () => {
+        if (!started || !active() || run.closing) return;
+        clearTimeout(lane.startTimer);
+        started();
+        started = null;
+      };
+      lane.startTimer = setTimeout(() => {
+        if (active() && started) this._fail(run, recognitionFailed);
+      }, 10000);
+      rec.onstart = connected;
       let onset;
       rec.onspeechstart = () => { onset = performance.now(); };
       lane.finalize = () => {
@@ -410,14 +474,34 @@
       };
       rec.onresult = event => {
         if (!active()) return;
+        connected();
+        // The Web Speech result list can shrink when interim hypotheses
+        // disappear. Do not turn withdrawn text into a final on stop().
+        for (const [i, partial] of partials) {
+          if (i < event.results.length) continue;
+          partials.delete(i);
+          this._withdraw(run, partial);
+        }
         for (let i = Math.max(event.resultIndex, committed); i < event.results.length; i++) {
           const result = event.results[i];
           if (!result) continue;
           const partial = partials.get(i);
           const text = result[0]?.transcript.trim() || (result.isFinal && partial?.text);
-          if (!text) continue;
+          if (!text) {
+            if (partial) {
+              partials.delete(i);
+              this._withdraw(run, partial);
+            }
+            continue;
+          }
           lane.retries = 0;
-          const candidate = partial || this._candidate(run, lane, text, onset);
+          // Chrome exposes audio timestamps only on some builds. They use a
+          // recognizer-relative clock, so avoid comparing them after a restart.
+          const {audioStartTime:start, audioEndTime:end} = result;
+          const span = !lane.input.restarted && Number.isFinite(start) && Number.isFinite(end) && end > start
+            ? {start, end} : null;
+          const candidate = partial && !partial.phrase.closed ? partial : this._candidate(lane, text, onset, span, result.isFinal);
+          if (span) candidate.span = span;
           if (result.isFinal) {
             partials.delete(i);
             committed = i + 1;
@@ -444,10 +528,13 @@
       const began = performance.now();
       rec.onend = () => {
         if (!active()) return;
+        clearTimeout(lane.startTimer);
         lane.finalize();
         lane.rec = null;
         lane.resolveEnd();
         if (run.closing) return;
+        if (started || !run.ready) return this._fail(run, recognitionFailed);
+        lane.input.restarted = true;
         lane.retries = performance.now() - began > 8000 ? 0 : lane.retries + 1;
         if (lane.retries > 4) return this._fail(run, limitation);
         lane.retryTimer = setTimeout(() => {
@@ -457,36 +544,66 @@
       };
       try { rec.start(lane.track); }
       catch {
+        clearTimeout(lane.startTimer);
         lane.rec = null;
         lane.resolveEnd();
         const failedAt = run.lanes.indexOf(lane);
         if (failedAt > 0) throw new Error(failedAt > 1 ? dualInputError : concurrentError);
-        throw new Error('无法从所选音轨启动本机识别，请更新 Chrome 并重新准备语言。');
+        throw new Error(recognitionFailed);
       }
+      return listening;
     }
 
-    // Result indices belong to one recognizer and reset on restart. Match
-    // alternatives by active utterance within this input, never by index across
-    // recognizers. A new index on the same lane always starts a new sentence.
-    _candidate(run, lane, text, onset) {
+    // Indices belong to one recognizer and reset on restart. Match the oldest
+    // compatible utterance on this track. A recognizer can return a burst of
+    // multiple sentences before its peer delivers even the first one.
+    _candidate(lane, text, onset, span, final) {
       const {input} = lane;
-      const current = input.current;
-      if (current && (current.candidates.has(lane) || onset > current.finalAt)) {
-        this._settle(run, input);
+      const overlaps = other => !span || !other || (span.start < other.end && other.start < span.end);
+      let phrase;
+      for (const pending of input.pending) {
+        if (pending.candidates.has(lane) || onset > pending.finalAt) continue;
+        if (!overlaps(pending.candidates.values().next().value.span)) continue;
+        phrase = pending;
+        break;
       }
-      const previous = input.previous;
-      if (!input.current && previous && previous.missing === lane && !(onset > previous.ended)
-          && performance.now() - previous.ended < 1000 && normalized(text) === previous.key) {
-        input.previous = null;
-        return {phrase:{closed:true}};
+      if (!phrase) {
+        const duplicate = input.recent.findIndex(p => p.missing === lane && !(onset > p.ended) &&
+          overlaps(p.span) && performance.now() - p.ended < 1000 && normalized(text) === p.key);
+        if (duplicate >= 0) {
+          if (final) input.recent.splice(duplicate, 1);
+          return {phrase:{closed:true}};
+        }
+        phrase = {
+          candidates:new Map(),
+          row:{id:crypto.randomUUID(), channel:input.kind, original:'', translation:'', final:false}
+        };
+        input.pending.add(phrase);
       }
-      const phrase = input.current ||= {
-        candidates:new Map(),
-        row:{id:crypto.randomUUID(), channel:input.kind, original:'', translation:'', final:false}
-      };
       const candidate = {lane, phrase};
       phrase.candidates.set(lane, candidate);
       return candidate;
+    }
+
+    _withdraw(run, {lane, phrase}) {
+      if (phrase.closed) return;
+      const {input} = lane;
+      const {row, candidates} = phrase;
+      candidates.delete(lane);
+      if (candidates.size) {
+        if (phrase.finalAt !== undefined) this._settle(run, input, phrase);
+        else this._publish(run, row, bestMatch(phrase), false);
+        return;
+      }
+      input.pending.delete(phrase);
+      clearTimeout(phrase.timer);
+      phrase.closed = true;
+      for (const queue of run.queues) {
+        queue.jobs.delete(row.id);
+        if (queue.translating?.row === row) queue.translating.request.abort();
+      }
+      Object.assign(row, {withdrawn:true, original:'', translation:''});
+      this._line(run, row);
     }
 
     _update(run, candidate, text, final, confidence) {
@@ -498,8 +615,8 @@
       candidate.confidence = Number.isFinite(confidence) && confidence >= 0 && confidence <= 1 ? confidence : candidate.confidence ?? 0.5;
       if (final) {
         phrase.finalAt ??= performance.now();
-        if (phrase.candidates.size === 2 && [...phrase.candidates.values()].every(c => c.final)) {
-          this._settle(run, input);
+        if (phrase.candidates.size === 2) {
+          this._settle(run, input, phrase);
           return;
         }
       } else {
@@ -508,26 +625,30 @@
       if (phrase.finalAt !== undefined && !run.closing && !phrase.timer) {
         // Chrome can deliver the same utterance a little later on the other
         // language. Give it time to finish without delaying live interim text.
-        phrase.timer = setTimeout(() => this._settle(run, input), candidateWait);
+        phrase.timer = setTimeout(() => this._settle(run, input, phrase), candidateWait);
       }
     }
 
-    _settle(run, input) {
-      const phrase = input.current;
-      if (!phrase) return;
-      input.current = null;
+    _settle(run, input, phrase) {
+      if (phrase.closed) return;
       clearTimeout(phrase.timer);
+      const candidates = [...phrase.candidates.values()];
+      // A peer's final is never permission to commit a provisional transcript.
+      if (candidates.some(c => !c.final) && !run.output.signal.aborted) {
+        this._publish(run, phrase.row, bestMatch(phrase), false);
+        return;
+      }
+      input.pending.delete(phrase);
       phrase.closed = true;
       if (run.output.signal.aborted) return;
-      const candidates = [...phrase.candidates.values()];
-      const previous = input.previous = {
-        missing:run.lanes.find(lane => lane.input === input && !phrase.candidates.has(lane)),
-        ended:performance.now(), key:normalized(bestMatch(phrase).text)
-      };
+      if (candidates.length === 1) {
+        const missing = run.lanes.find(lane => lane.input === input && !phrase.candidates.has(lane));
+        input.recent.push({missing, ended:performance.now(), key:normalized(candidates[0].text), span:candidates[0].span});
+        if (input.recent.length > 8) input.recent.shift();
+      }
       const finish = () => {
         if (run.output.signal.aborted) return;
         const winner = bestMatch(phrase);
-        previous.key = normalized(winner.text);
         this._publish(run, phrase.row, winner, true);
       };
       if (!run.model.detector) return finish();
@@ -556,7 +677,7 @@
         if (changed) row.translation = '';
       }
       Object.assign(row, {original:text, final, from:route.from, to:route.to});
-      this.emit.line({ ...row });
+      this._line(run, row);
       const {queue} = route;
       if (row.translation || run.output.signal.aborted) return;
       if (queue.translating?.row === row && queue.translating.original === text && !queue.translating.request.signal.aborted) return;
@@ -587,7 +708,7 @@
             if (signal.aborted || request.signal.aborted || row.original !== original || row.from !== from) continue;
             if (!text.trim()) throw new Error('空译文');
             row.translation = text.trim();
-            this.emit.line({ ...row });
+            this._line(run, row);
           } catch {
             if (!signal.aborted && row.final && row.original === original && row.from === from) this.emit.status(untranslated);
           } finally {
@@ -619,7 +740,8 @@
 
     async _retire(lane) {
       clearTimeout(lane.retryTimer);
-      if (lane.rec && !this.disposed) {
+      clearTimeout(lane.startTimer);
+      if (lane.rec && !this.disposed && this.run?.ready) {
         try { lane.rec.stop(); } catch { lane.resolveEnd(); }
         if (lane.rec) await bounded(lane.ended, 1000);
       }
@@ -628,10 +750,12 @@
         lane.rec = null;
         try { rec.abort(); } catch {}
       }
-      if (!this.disposed) lane.finalize?.();
+      if (!this.disposed && this.run?.ready) lane.finalize?.();
     }
 
     async _stop(run) {
+      this._flushEarly(run);
+      if (!run.ready) run.output.abort();
       run.capture.abort();
       clearInterval(run.meterTimer);
       const draining = Promise.all(run.lanes.map(lane => this._retire(lane)));
@@ -639,7 +763,9 @@
       for (const { kind } of run.meters) this.emit.level(kind, 0);
       const closed = run.context?.close().catch(quiet);
       await draining;
-      for (const input of run.meters) this._settle(run, input);
+      for (const input of run.meters) {
+        if (input.pending) for (const phrase of input.pending) this._settle(run, input, phrase);
+      }
       if (!this.disposed) {
         await Promise.all(run.meters.map(input => input.resolving));
         const workers = run.queues.map(queue => queue.worker).filter(Boolean);

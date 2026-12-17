@@ -556,3 +556,29 @@ test('模型失效后能重新准备，保存和回看时明确提示未翻译�
   assert.equal(by('roomStatus').textContent,'部分字幕未能翻译，已保留原文。');
   assert.equal(query('.utterance .original').textContent,'Agenda');
 });
+
+test('撤回的临时字幕不进入自动保存或最终记录，正式字幕不受撤回影响', async () => {
+  const {state,by,click,query,submit,timers} = await boot();
+  await click('launch');
+  await click('launch');
+  const checkpoint = async () => {
+    for (const timer of [...timers.values()]) if (timer.delay === 1000) await timer.fn();
+  };
+  state.emit.line({id:'noise',original:'draft',final:false});
+  await checkpoint();
+  assert.equal(state.saves.size,0);
+  state.emit.line({id:'noise',withdrawn:true});
+  assert.equal(query('.utterance'),null);
+  assert.match(by('transcript').textContent,/正在聆听/);
+  state.emit.line({id:'valid',original:'Here.',final:true});
+  state.emit.line({id:'draft',original:'draft',final:false});
+  await checkpoint();
+  assert.equal([...state.saves.values()][0].lines.length,1);
+  for (const id of ['valid','draft']) state.emit.line({id,withdrawn:true});
+  assert.equal(by('transcript').children.length,1);
+  assert.equal(query('.utterance .original').textContent,'Here.');
+  await click('end');
+  await submit();
+  const [record] = state.saves.values();
+  assert.deepEqual(record.lines.map(r=>r.original),['Here.']);
+});

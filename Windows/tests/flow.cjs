@@ -440,3 +440,38 @@ for (const source of ['system','mic']) {
     assert.deepEqual(seen.events,[source]);
   });
 }
+
+test('等待两路语言识别就绪，保留首句，撤回后悬浮窗和记录只显示有效内容', async t => {
+  const devices = mockDevices();
+  const {seen,Speech} = devices;
+  Speech.prototype.start = function() { seen.starts.push(this); };
+  const {w,$,q,click,pip,submit} = await boot(t,devices);
+  q('.scene[data-source=mic]').click();
+  click('launch');
+  await waitFor(()=>$('launch').textContent === '开始同传','models not ready');
+  click('launch');
+  await waitFor(()=>seen.starts.length === 2,'listeners not started');
+  const [en,zh] = seen.starts;
+  en.result('Hello',false);
+  await sleep(5);
+  assert.ok($('room').hidden);
+  zh.onstart();
+  await waitFor(()=>!!q('.utterance .original'),'first result lost while starting');
+  assert.equal(q('.utterance .original').textContent,'Hello');
+  en.result('Hello everyone.',true,0,.94);
+  zh.result('噪音',true,0,.15);
+  await waitFor(() => q('.utterance .translation').textContent === '译Hello everyone.','missing final text');
+  click('openPip');
+  await sleep(0);
+  en.result('draft',false,1);
+  await waitFor(()=>pip('tr').textContent === '译draft','draft not displayed');
+  en.onresult({resultIndex:1,results:[{isFinal:true}]});
+  assert.equal(pip('tr').textContent,'译Hello everyone.');
+  assert.doesNotMatch($('transcript').textContent,/draft/);
+  click('end');
+  await submit();
+  const [record] = await new w.LiveStore().list();
+  assert.equal(record.lines.length,1);
+  assert.equal(record.lines[0].original,'Hello everyone.');
+  assert.doesNotMatch(w.LiveStore.export(record),/draft/);
+});

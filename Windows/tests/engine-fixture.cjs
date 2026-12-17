@@ -31,6 +31,7 @@ function mockDevices() {
       assert.equal(track.readyState, 'live');
       this.track = track;
       seen.starts.push(this);
+      this.onstart?.();
     }
     stop() { this.onend(); }
     abort() { this.aborted = true; this.onend(); }

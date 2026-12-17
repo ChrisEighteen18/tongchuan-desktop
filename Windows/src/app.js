@@ -665,9 +665,20 @@
     return session.duration;
   }
   function receive(data) {
-    if (!session || !data.original) return;
-    const t = elapsed();
+    if (!session) return;
     let entry = lineMap.get(data.id);
+    if (data.withdrawn) {
+      if (!entry || entry.line.final) return;
+      entry.node.remove();
+      session.lines.splice(session.lines.indexOf(entry.line),1);
+      lineMap.delete(data.id);
+      if (session.lines.length) $('transcript').lastElementChild.classList.add('new');
+      else $('transcript').append(element('div','empty','正在聆听，识别到语音后会在这里显示字幕。'));
+      updatePip();
+      return;
+    }
+    if (!data.original) return;
+    const t = elapsed();
     if (!entry) {
       const line = {id:data.id,start:t,end:t,original:'',translation:'',final:false,
         channel:data.channel || session.source,from:data.from || prefs.from,to:data.to || prefs.to};
@@ -706,9 +717,12 @@
     if (!session || !dirty || !session.lines.length) return;
     const record = session;
     dirty = false;
+    // Chrome may withdraw interim results entirely. Never persist a draft.
+    const lines = record.lines.filter(line => line.final);
+    if (!lines.length) return;
     elapsed();
     try {
-      await db.save(record);
+      await db.save({...record, lines});
       if (session === record) say('saveError','');
     } catch (e) {
       if (session !== record) return;
