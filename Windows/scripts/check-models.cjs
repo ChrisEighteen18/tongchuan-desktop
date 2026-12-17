@@ -126,8 +126,28 @@ async function check() {
       }
       save(name);
     }
-    await run('en',100000);
-    await run('zh',85000);
+    // A new Chrome profile can report downloadable before its component
+    // service is ready. Retry the user action only on an actual setup error.
+    // Never retry or discard a failed translation or speech sample.
+    const installErrors = [];
+    for (const name of ['en','zh']) {
+      await run(name,90000);
+      for (const delay of [4000,10000]) {
+        const item = checks[name];
+        if (item.status !== 'unverified' || item.samples ||
+            !['downloadable','downloading'].includes(item.before) ||
+            !/^(NotSupported|Network|Operation)Error:/.test(item.error || '')) break;
+        installErrors.push({name,error:item.error});
+        await new Promise(resolve => setTimeout(resolve,delay));
+        await page.locator('#' + name).evaluate(button => {
+          button.disabled = false;
+          delete button.dataset.done;
+          delete button.dataset.result;
+        });
+        await run(name,45000);
+      }
+    }
+    if (installErrors.length) checks.installErrors = installErrors;
     const samples = ['en','zh'].flatMap(name => {
       const rows = checks[name].samples || [];
       delete checks[name].samples;
