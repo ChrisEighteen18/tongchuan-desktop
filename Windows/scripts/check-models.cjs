@@ -4,6 +4,7 @@
 // installed Chrome and an isolated, disposable profile, never a user's data.
 const fs = require('node:fs');
 const os = require('node:os');
+const http = require('node:http');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 const {createHash} = require('node:crypto');
@@ -23,6 +24,58 @@ function save(name) {
   if (name) console.log(name + ' ' + JSON.stringify(checks[name]));
 }
 
+// Read-only diagnostics. Neither endpoint can satisfy the file:// gate.
+async function snapshot() {
+  const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+  async function state(call) {
+    let timer;
+    try {
+      return await Promise.race([call(),new Promise(resolve => {
+        timer = setTimeout(() => resolve('timeout'),5000);
+      })]);
+    } catch (error) { return error.name; }
+    finally { clearTimeout(timer); }
+  }
+  const speech = {}, translation = {};
+  const pairs = [['en','zh'],['zh','en']];
+  await Promise.all([
+    ...pairs.map(async ([sourceLanguage,targetLanguage]) => {
+      translation[sourceLanguage] = await state(()=>window.Translator.availability({sourceLanguage,targetLanguage}));
+    }),
+    ...['conversation','dictation','command','default'].map(async quality => {
+      const options = {processLocally:true};
+      if (quality !== 'default') options.quality = quality;
+      speech[quality] = Object.fromEntries(await Promise.all(['en-US','zh-CN'].map(async lang =>
+        [lang,await state(()=>Speech.available({...options,langs:[lang]}))])));
+    })
+  ]);
+  return {protocol:location.protocol,origin:self.origin,secure:isSecureContext,translation,speech};
+}
+async function compareOrigins(context,page) {
+  const data = checks.origins = {diagnosticOnly:true};
+  const server = http.createServer((_request,response) => {
+    response.writeHead(200,{'Content-Type':'text/html','Content-Security-Policy':"default-src 'none'"});
+    response.end('<!doctype html><title>Local model availability</title>');
+  });
+  let local;
+  try {
+    data.file = await page.evaluate(snapshot);
+    await new Promise((resolve,reject) => {
+      server.once('error',reject);
+      server.listen(0,'127.0.0.1',resolve);
+    });
+    local = await context.newPage();
+    await local.goto('http://127.0.0.1:' + server.address().port + '/', {timeout:5000});
+    data.localhost = await local.evaluate(snapshot);
+  } catch (error) { data.error = String(error); }
+  finally {
+    server.close();
+    server.closeAllConnections();
+    await local?.close();
+    save('origins');
+  }
+}
+
 async function check() {
   if (process.platform !== 'win32' || process.arch !== 'x64' || process.env.GITHUB_ACTIONS !== 'true') {
     throw Error('Requires a Windows x64 GitHub Actions runner');
@@ -34,7 +87,7 @@ async function check() {
   let context;
   try {
     const voices = ['en','zh'].map(tag => path.join(tmp,'hardware-' + tag + '.wav'));
-    const files = ['src/engine.js','tests/hardware-runner.js','tests/quality.html','tests/quality.js'];
+    const files = ['src/engine.js','tests/hardware-runner.js','tests/quality.js'];
     report.sha256 = {};
     for (const file of [...voices,...files.map(file => path.join(base,file))]) {
       const data = fs.readFileSync(file);
@@ -45,8 +98,8 @@ async function check() {
       '<button id="' + name + '">' + name + '</button>').join('');
     fs.writeFileSync(path.join(dir,'index.html'), '<!doctype html><meta charset="utf-8">' +
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'self\' file:; connect-src \'none\'">' +
-      '<input id="voices" type="file" multiple>' + buttons + '<pre id="report"></pre>' +
-      '<script src="engine.js"></script><script src="hardware-runner.js"></script>');
+      '<input id="voices" type="file" multiple>' + buttons +
+      '<script src="engine.js"></script><script src="quality.js" data-ci></script><script src="hardware-runner.js"></script>');
 
     // Playwright defaults disable component updates and background networking,
     // which Chrome needs to install its own translation and speech packs.
@@ -66,35 +119,28 @@ async function check() {
       await button.click({timeout:5000});
       try {
         await page.locator('#' + name + '[data-done]').waitFor({state:'attached',timeout});
-        checks[name] = JSON.parse(await page.locator('#report').textContent());
+        checks[name] = JSON.parse(await button.getAttribute('data-result'));
       } catch (error) {
         checks[name].error = String(error);
-        checks[name].partial = await page.locator('#report').textContent();
+        checks[name].partial = await button.getAttribute('data-result');
       }
       save(name);
     }
-    await run('en',90000);
-    await run('zh',60000);
+    await run('en',100000);
+    await run('zh',85000);
+    const samples = ['en','zh'].flatMap(name => {
+      const rows = checks[name].samples || [];
+      delete checks[name].samples;
+      return rows.map(row => ({from:name,...row}));
+    });
+    const matched = samples.filter(row => row.state === 'ok').length;
+    const complete = ['en','zh'].every(name => samples.filter(row => row.from === name).length === 4);
+    const status = samples.some(row => row.state === 'review') ? 'failed' :
+      complete && matched === 8 ? 'passed' : 'unverified';
+    checks.quality = {status,matched,samples};
+    save('quality');
     await run('speech',120000);
-
-    // Reuse the shipped eight-sentence quality check. Run it independently
-    // even when Chrome lacks speech support, and save every actual translation.
-    const quality = await context.newPage();
-    try {
-      await quality.goto(url('quality.html'));
-      await quality.locator('#run').click({timeout:5000});
-      await quality.locator('#copy:enabled').waitFor({timeout:80000});
-      const samples = await quality.locator('#samples .sample').evaluateAll(rows => rows.map(row => ({
-        source:row.querySelector('.source').textContent, output:row.querySelector('.target').textContent,
-        result:row.lastElementChild.textContent, state:row.lastElementChild.dataset.state
-      })));
-      const state = await quality.locator('#summary').getAttribute('data-state');
-      const status = samples.some(s => s.state === 'review') ? 'failed' :
-        state === 'ok' && samples.length === 8 && samples.every(s => s.state === 'ok') ? 'passed' : 'unverified';
-      checks.quality = {status,samples,summary:await quality.locator('#detail').textContent(),
-        models:await quality.locator('#models .model').allTextContents()};
-    } catch (error) { checks.quality.error = String(error); }
-    finally { await quality.close(); save('quality'); }
+    await compareOrigins(context,page);
 
     const ready = ['en','zh','speech'].every(name => checks[name].status === 'passed');
     for (const name of ['mic','system','both']) {

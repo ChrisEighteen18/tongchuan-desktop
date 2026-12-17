@@ -517,7 +517,7 @@ test('local meeting quality when installed, otherwise continuous dictation; punc
       seen.checks.push(options);
       assert.equal(options.processLocally,true);
       if (options.quality === 'conversation') return meeting ? 'available' : 'downloadable';
-      assert.equal(options.quality,'dictation');
+      if (options.quality !== 'dictation') return 'unavailable';
       return installed ? 'available' : 'downloadable';
     };
     Speech.install = async options => {
@@ -917,5 +917,93 @@ test('unsupported optional conversation quality falls back to local dictation', 
   await engine.prepare(pair);
   await engine.start('mic');
   assert.ok(seen.starts.every(rec => rec.processLocally && rec.quality === 'dictation'));
+  await engine.dispose();
+});
+
+test('Chrome with experimental engines disabled uses the ordinary local pack on every input', async () => {
+  const {engine,seen,Speech} = fixture();
+  Speech.prototype.quality = 'command';
+  let installed = false;
+  Speech.available = async options => {
+    seen.checks.push(options);
+    assert.equal(options.processLocally,true);
+    if (options.quality && options.quality !== 'command') return 'unavailable';
+    return installed || options.langs[0] === 'en-US' ? 'available' : 'downloadable';
+  };
+  Speech.install = async options => {
+    assert.equal(options.processLocally,true);
+    assert.equal(options.quality,'command');
+    assert.deepEqual([...options.langs],['zh-CN']);
+    seen.installs.push(options);
+    installed = true;
+    return true;
+  };
+  await engine.prepare(pair);
+  assert.equal(seen.installs.length,1);
+  assert.equal(seen.events.length,0);
+  await engine.start('both');
+  assert.equal(seen.starts.length,4);
+  for (const rec of seen.starts) {
+    assert.ok(rec.processLocally && rec.continuous && rec.interimResults);
+    assert.equal(rec.quality,'command');
+  }
+  const [en,zh] = seen.starts;
+  en.onspeechstart();
+  en.result('Ready?',true);
+  zh.onspeechstart();
+  zh.result('准备好了。',true);
+  await engine.stop();
+  assert.deepEqual(seen.lines.filter(r=>r.translation).map(r=>r.from),['en-US','zh-CN']);
+  await engine.dispose();
+});
+
+test('prefer installed quality across both languages, then download the best supported backend', async () => {
+  for (const [states,expected,downloads] of [
+    [['available','available','available','available'],'conversation',0],
+    [['downloadable','available','available','available'],'dictation',0],
+    [['downloadable','downloadable','available','available'],'command',0],
+    [['downloadable','downloadable','downloadable','available'],undefined,0],
+    [['downloadable','downloadable','downloadable','downloadable'],'dictation',1],
+    [['downloadable','unavailable','downloadable','downloadable'],'command',1],
+    [['downloadable','unavailable','unavailable','downloadable'],undefined,1],
+    [['downloadable','unavailable','unavailable','unavailable'],'conversation',1]
+  ]) {
+    const {engine,seen,Speech} = fixture();
+    Speech.prototype.quality = 'browser-default';
+    const options = ['conversation','dictation','command',undefined];
+    Speech.available = async plan => {
+      assert.equal(plan.processLocally,true);
+      if (plan.quality === undefined) assert.ok(!('quality' in plan));
+      return states[options.indexOf(plan.quality)];
+    };
+    Speech.install = async plan => {
+      seen.installs.push(plan);
+      assert.equal(plan.quality,expected);
+      assert.equal(plan.processLocally,true);
+      assert.deepEqual([...plan.langs],[pair.from,pair.to]);
+      states[options.indexOf(plan.quality)] = 'available';
+      return true;
+    };
+    await engine.prepare(pair);
+    assert.equal(seen.installs.length,downloads);
+    await engine.start('mic');
+    assert.ok(seen.starts.every(rec=>rec.quality === (expected || 'browser-default') && rec.processLocally));
+    await engine.dispose();
+  }
+});
+
+test('unsupported quality values skip to browser default, permission refusal never triggers alternative installs', async () => {
+  const {engine,seen,Speech} = fixture();
+  Speech.prototype.quality = 'browser-default';
+  Speech.available = async options => {
+    if ('quality' in options) throw new TypeError('unknown enum');
+    return 'available';
+  };
+  await engine.prepare(pair);
+  assert.equal(engine.prepared.quality,undefined);
+  Speech.available = async () => { throw new DOMException('', 'NotAllowedError'); };
+  await assert.rejects(engine.prepare({...pair,to:'fr-FR'}),/允许 Chrome/);
+  assert.equal(seen.installs.length,0);
+  assert.equal(seen.events.length,0);
   await engine.dispose();
 });

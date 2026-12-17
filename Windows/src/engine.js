@@ -66,33 +66,39 @@
     return recognition;
   }
 
-  async function speechQuality(Speech, langs, signal) {
-    if (!('quality' in localRecognition(Speech, langs[0]))) return undefined;
-    // Prefer an installed meeting model. Otherwise request the full continuous
-    // dictation model, avoiding an implicit download of a large extra model.
-    try {
-      const states = await Promise.all(langs.map(lang => watch(Speech.available({
-        langs:[lang], processLocally:true, quality:'conversation'
-      }),signal)));
-      return states.every(state => state === 'available') ? 'conversation' : 'dictation';
-    } catch (error) {
-      // Some releases expose quality but don't recognize conversation yet.
-      if (!signal.aborted && ['NotSupportedError','TypeError'].includes(error.name)) return 'dictation';
-      throw error;
+  async function planSpeech(Speech, langs, signal) {
+    // Chrome can expose the quality property while the conversation and
+    // dictation backends are disabled. The standard SODA backend (command)
+    // also supports continuous listening. Keep both languages on one backend.
+    const probe = localRecognition(Speech, langs[0]);
+    const choices = 'quality' in probe ? ['conversation','dictation','command',undefined] : [undefined];
+    const downloads = new Map();
+    let unsupportedIndex = 0;
+    for (const quality of choices) {
+      if (signal.aborted) throw cancelled();
+      const plans = langs.map(lang => ({langs:[lang], processLocally:true, ...(quality && {quality})}));
+      let states;
+      try {
+        states = await Promise.all(plans.map(plan => watch(Speech.available(plan), signal)));
+      } catch (error) {
+        if (quality && !signal.aborted && ['NotSupportedError','TypeError'].includes(error.name)) continue;
+        throw error;
+      }
+      const bad = states.findIndex(state => !['available','downloadable','downloading'].includes(state));
+      if (bad !== -1) { unsupportedIndex = bad; continue; }
+      const missing = plans.filter((_, i) => states[i] !== 'available');
+      if (!missing.length) return {quality, missing};
+      downloads.set(quality, {quality, missing});
     }
+    // Avoid implicitly downloading a large meeting model if a smaller
+    // continuous backend can install both languages.
+    for (const quality of ['dictation','command',undefined,'conversation']) {
+      if (downloads.has(quality)) return downloads.get(quality);
+    }
+    throw new Error(langs[unsupportedIndex] + ' → ' + langs[1-unsupportedIndex] + ' 方向不可用。' + noSpeechPack);
   }
 
-  async function checkSpeech(Speech, from, quality, signal) {
-    const options = { langs: [from], processLocally: true };
-    if (quality) options.quality = quality;
-    const state = await watch(Speech.available(options), signal);
-    if (state === 'available') return null;
-    if (state !== 'downloadable' && state !== 'downloading') throw new Error(noSpeechPack);
-    return options;
-  }
-
-  async function prepareSpeech(Speech, plans, signal, status) {
-    const missing = plans.filter(Boolean);
+  async function prepareSpeech(Speech, missing, signal, status) {
     if (!missing.length) return;
     status('正在安装本机语音包，首次准备可能需要几分钟…');
     const options = { ...missing[0], langs: missing.flatMap(plan => plan.langs) };
@@ -276,12 +282,10 @@
       try {
         status('正在检查本机语言支持…');
         // No capture or downloads until every requested direction is supported.
-        const quality = await speechQuality(Speech, [from,to], signal);
+        const {quality, missing} = await planSpeech(Speech, [from,to], signal);
         const plans = await Promise.all(directions.map(async ([source,target]) => {
           try {
-            return await Promise.all([
-              checkSpeech(Speech, source, quality, signal), checkTranslator(source, target, signal)
-            ]);
+            return await checkTranslator(source, target, signal);
           } catch (error) {
             if (error.name === 'Error') {
               throw new Error(source + ' → ' + target + ' 方向不可用。' + error.message);
@@ -291,8 +295,8 @@
         }));
         if (signal.aborted) throw cancelled();
         await Promise.all([
-          prepareSpeech(Speech, plans.map(plan => plan[0]), signal, status),
-          ...plans.map(([,translation], index) => prepareTranslator(translation, signal, status).then(model => {
+          prepareSpeech(Speech, missing, signal, status),
+          ...plans.map((translation, index) => prepareTranslator(translation, signal, status).then(model => {
             if (signal.aborted) model?.destroy();
             else models[index] = model;
           }))

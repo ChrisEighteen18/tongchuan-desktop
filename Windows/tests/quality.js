@@ -56,6 +56,64 @@
     }]
   ];
 
+  function assess(sample, text) {
+    const normalized = text.normalize('NFKC').replace(/\s+/gu,' ').trim();
+    const compact = sample.id === 0 ? normalized.replace(/\s+/gu,'') : normalized;
+    const targetScript = sample.id === 0 ? /\p{Script=Han}/u : /\p{Script=Latin}/u;
+    const missed = Object.keys(sample.checks).filter(key=>!sample.checks[key].test(compact));
+    if (!targetScript.test(compact) || text === sample.source) missed.unshift('目标语言');
+    return {output:text, result:missed.length ? '需复核 · '+missed.join('、') : '检查项匹配', state:missed.length ? 'review' : 'ok'};
+  }
+
+  const langs = ['en-US','zh-CN'];
+  async function speechSupport() {
+    if (!engine?.available || !engine.install) throw new DOMException('On-device speech API unavailable','NotSupportedError');
+    const rec = new engine();
+    if (!('processLocally' in rec)) throw new DOMException('Local recognition required','NotSupportedError');
+    rec.processLocally = true;
+    if (!rec.processLocally) throw new DOMException('Local recognition required','NotSupportedError');
+    const support = {};
+    const options = {processLocally:true};
+    const names = 'quality' in rec ? ['conversation','dictation','command','default'] : ['default'];
+    for (const name of names) {
+      const query = name === 'default' ? options : {...options,quality:name};
+      try {
+        support[name] = Object.fromEntries(await Promise.all(langs.map(async lang =>
+          [lang,await bounded(()=>engine.available({...query,langs:[lang]}))])));
+      } catch (error) {
+        if (name === 'default' || !['NotSupportedError','TypeError'].includes(error.name)) throw error;
+        support[name] = {error:error.name};
+      }
+      if (langs.every(lang=>support[name][lang] === 'available')) break;
+    }
+    const selected = names.find(name=>langs.every(lang=>support[name]?.[lang] === 'available')) ||
+      ['dictation','command','default','conversation'].find(name=>langs.every(lang=>
+        ['available','downloadable','downloading'].includes(support[name]?.[lang])));
+    if (selected && selected !== 'default') options.quality = selected;
+    return {support,selected,options};
+  }
+
+  // The CI harness already holds an activated Translator in its file://
+  // document. Test that instance directly, with exactly the manual page's cases
+  // and scoring. The standalone page below never downloads a model.
+  if (document.currentScript?.hasAttribute('data-ci')) {
+    window.checkSpeechSupport = speechSupport;
+    window.checkModelTranslations = async (pair,model) => {
+      const index = directions.findIndex(d => d.sourceLanguage === pair.sourceLanguage && d.targetLanguage === pair.targetLanguage);
+      if (index < 0) throw Error('Unexpected translation pair');
+      const results = [];
+      for (const [id,,source,checks] of cases) {
+        if (id !== index) continue;
+        try {
+          const output = await bounded(signal=>model.translate(source,{signal}));
+          results.push({source,...assess({id,source,checks},output.trim())});
+        } catch (error) { results.push({source,output:'',result:failure(error),state:'pending'}); }
+      }
+      return results;
+    };
+    return;
+  }
+
   function element(tag, text, className) {
     const node = document.createElement(tag);
     node.textContent = text;
@@ -120,26 +178,17 @@
     } catch (error) { set(value,failure(error),'pending'); }
     return false;
   }
-  async function checkSpeech(lang,index) {
-    const options = {langs:[lang],processLocally:true};
+  async function checkSpeech() {
     try {
-      if (!engine?.available || !engine.install) return availability(index,null);
-      const probe = new engine();
-      if (!('processLocally' in probe)) return availability(index,null);
-      probe.processLocally = true;
-      if (!probe.processLocally) return availability(index,null);
-      if ('quality' in probe) options.quality = 'dictation';
-      return availability(index,()=>engine.available(options));
-    } catch { return availability(index,null); }
-  }
-  function inspect(sample, text) {
-    set(sample.output,text || '空译文');
-    const normalized = text.normalize('NFKC').replace(/\s+/gu,' ').trim();
-    const compact = sample.id === 0 ? normalized.replace(/\s+/gu,'') : normalized;
-    const targetScript = sample.id === 0 ? /\p{Script=Han}/u : /\p{Script=Latin}/u;
-    const missed = Object.keys(sample.checks).filter(key=>!sample.checks[key].test(compact));
-    if (!targetScript.test(compact) || text === sample.source) missed.unshift('目标语言');
-    set(sample.result,missed.length ? '需复核 · '+missed.join('、') : '检查项匹配',missed.length ? 'review' : 'ok');
+      const {selected,support} = await speechSupport();
+      await Promise.all(langs.map(async (lang,i) => {
+        const state = selected && support[selected][lang];
+        await availability(i,()=>state || 'unavailable');
+        if (state === 'available') models[i].value.textContent += ' · '+selected;
+      }));
+    } catch (error) {
+      for (const model of models.slice(0,2)) set(model.value,failure(error),'pending');
+    }
   }
   async function checkDirection({sourceLanguage,targetLanguage},id) {
     const pair = {sourceLanguage,targetLanguage};
@@ -158,7 +207,9 @@
         set(sample.result,'翻译中…');
         try {
           const output = await bounded(signal=>model.translate(sample.source,{signal}));
-          inspect(sample,output.trim());
+          const checked = assess(sample,output.trim());
+          set(sample.output,checked.output || '空译文');
+          set(sample.result,checked.result,checked.state);
         } catch (error) { set(sample.result,failure(error),'pending'); }
       }
     } catch (error) {
@@ -176,7 +227,7 @@
     for (const {value} of models) set(value,'检查中…');
     for (const sample of samples) { set(sample.output,'—'); set(sample.result,'待检查'); }
     try {
-      await Promise.all([checkSpeech('en-US',0), checkSpeech('zh-CN',1), ...directions.map(checkDirection)]);
+      await Promise.all([checkSpeech(), ...directions.map(checkDirection)]);
       const missing = models.filter(m=>m.value.dataset.state !== 'ok').length;
       const matched = samples.filter(s=>s.result.dataset.state === 'ok').length;
       const review = samples.filter(s=>s.result.dataset.state === 'review').length;

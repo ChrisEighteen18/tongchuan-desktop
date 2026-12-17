@@ -29,7 +29,7 @@ else (() => {
     button.onclick = async () => {
       button.disabled = true;
       const result = { status:'unverified' };
-      const show = () => { $('report').textContent = JSON.stringify(result); };
+      const show = () => { button.dataset.result = JSON.stringify(result); };
       try { await action(result,show); }
       catch (error) { result.status = 'unverified'; result.error = String(error); }
       finally { show(); button.dataset.done = 'yes'; }
@@ -45,32 +45,27 @@ else (() => {
       show();
       if (!ready(result.before) && !downloadable(result.before)) return;
       const model = await Translator.create(pair);
-      model.destroy();
-      result.after = await Translator.availability(pair);
+      try {
+        result.samples = await window.checkModelTranslations(pair,model);
+        show();
+        result.after = await Translator.availability(pair);
+      } finally { model.destroy(); }
       if (ready(result.after)) result.status = 'passed';
     });
   }
 
   step('speech', async (result, show) => {
     const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!Speech?.available || !Speech.install) throw Error('On-device SpeechRecognition unavailable');
-    const rec = new Speech();
-    if (!('processLocally' in rec)) throw Error('Local recognition required');
-    const options = { processLocally:true };
-    const states = async () => Object.fromEntries(await Promise.all(order.mic.map(async lang =>
-      [lang,await Speech.available({...options,langs:[lang]})])));
-    if ('quality' in rec) {
-      options.quality = 'conversation';
-      result.conversation = await states();
-      if (!Object.values(result.conversation).every(ready)) options.quality = 'dictation';
-    }
-    result.options = options;
-    result.before = await states();
+    const {support,selected,options} = await window.checkSpeechSupport();
+    Object.assign(result,{support,selected,options});
+    if (!selected) return;
+    result.before = support[selected];
     show();
     const langs = order.mic.filter(lang => downloadable(result.before[lang]));
     if (langs.length) result.installed = await Speech.install({...options,langs});
-    result.after = await states();
-    if (result.installed !== false && Object.values(result.after).every(ready)) result.status = 'passed';
+    result.after = Object.fromEntries(await Promise.all(order.mic.map(async lang =>
+      [lang,await Speech.available({...options,langs:[lang]})])));
+    if ((!langs.length || result.installed === true) && Object.values(result.after).every(ready)) result.status = 'passed';
   });
 
   class FixtureEngine extends window.LiveEngine {
